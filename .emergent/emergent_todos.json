@@ -1,30 +1,18 @@
 [
   {
-    "content": "Fix 1: Mixed delivery per-origin actual metal/stones/gross/items (verified)",
+    "content": "Fix 1: Carry per-origin bag/design, metal, stones (count+weight) AND pieces through merge/split/QC/repack; dispatch uses per-origin actuals (operator can confirm), not metal-share",
     "status": "completed"
   },
   {
-    "content": "Fix 2: Dispatch=in-transit vs showroom receipt=received; reconcile (verified)",
+    "content": "Fix 2: Recovery scoped to an identified collection's eligible bags (operator-selected); preview; proportional within that set incl. approved receiving shortage",
     "status": "completed"
   },
   {
-    "content": "Fix 3: Explicit approval; Admin-only limit; revalidate at approval; signed loss/gain (verified)",
+    "content": "Fix 3: Interrupted-posting safety for bag-create, split, dispatch, approval (idempotent/resumable); prove via isolated-DB interruption tests",
     "status": "completed"
   },
   {
-    "content": "Fix 4: New-Bag draft isolated per operator+metal+workspace (write-through; verified no cross-metal contamination)",
-    "status": "completed"
-  },
-  {
-    "content": "Fix 5: Staff distinguisher; historical-cost unresolved; atomic one-time posting for split/dispatch/approve + client_token unique index (verified)",
-    "status": "completed"
-  },
-  {
-    "content": "Recovery basis includes approved receiving shortage (verified 51/49)",
-    "status": "completed"
-  },
-  {
-    "content": "Comprehensive re-verification with testing_agent (100% pass)",
+    "content": "Test all with testing_agent (UI synthetic + isolated-db interruption + existing parallel); fix bugs",
     "status": "completed"
   }
 ]

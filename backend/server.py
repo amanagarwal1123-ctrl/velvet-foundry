@@ -58,6 +58,7 @@ INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("id", ASCENDING)], name="id", unique=True),
         IndexModel([("workspace", ASCENDING), ("metal", ASCENDING), ("status", ASCENDING)], name="ws_metal_status"),
         IndexModel([("composition.bag_id", ASCENDING)], name="comp_bag"),
+        IndexModel([("workspace", ASCENDING), ("packet_no", ASCENDING)], name="ws_packet_no", unique=True),
     ],
     "movements": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("packet_id", ASCENDING)], name="packet")],
     "handovers": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("packet_id", ASCENDING)], name="packet")],
@@ -67,7 +68,11 @@ INDEXES: dict[str, list[IndexModel]] = {
     "recoveries": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("workspace", ASCENDING), ("metal", ASCENDING)], name="ws_metal")],
     "expenses": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("workspace", ASCENDING), ("metal", ASCENDING)], name="ws_metal")],
     "payments": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("workspace", ASCENDING)], name="ws")],
-    "deliveries": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("workspace", ASCENDING), ("metal", ASCENDING)], name="ws_metal")],
+    "deliveries": [
+        IndexModel([("id", ASCENDING)], name="id", unique=True),
+        IndexModel([("workspace", ASCENDING), ("metal", ASCENDING)], name="ws_metal"),
+        IndexModel([("client_token", ASCENDING)], name="client_token", unique=True, partialFilterExpression={"client_token": {"$type": "string"}}),
+    ],
     "files": [IndexModel([("id", ASCENDING)], name="id", unique=True)],
 }
 
@@ -97,16 +102,64 @@ def val_metal(metal: str) -> str:
 
 
 def scale_composition(composition: list[dict], target_metal: float) -> list[dict]:
-    """Scale a packet's per-bag composition to a new total metal weight."""
+    """Scale a packet's per-bag composition to a new total metal weight.
+
+    Only the metal is rescaled by a move/process loss; each origin's stones and
+    piece count are PRESERVED (stones and pieces do not shrink with metal loss).
+    """
     current = sum(float(c.get("metal_g", 0) or 0) for c in composition)
     if current <= 0:
         return composition
     factor = target_metal / current
-    scaled = [{"bag_id": c["bag_id"], "metal_g": round(float(c["metal_g"]) * factor, 4)} for c in composition]
+    scaled = [
+        {
+            "bag_id": c["bag_id"],
+            "design_name": c.get("design_name"),
+            "metal_g": round(float(c.get("metal_g", 0) or 0) * factor, 4),
+            "stone_count": float(c.get("stone_count", 0) or 0),
+            "stone_weight_g": float(c.get("stone_weight_g", 0) or 0),
+            "pieces": float(c.get("pieces", 0) or 0),
+        }
+        for c in composition
+    ]
     diff = round(target_metal - sum(c["metal_g"] for c in scaled), 4)
     if scaled and abs(diff) >= 0.0001:
         scaled[-1]["metal_g"] = round(scaled[-1]["metal_g"] + diff, 4)
     return scaled
+
+
+def packet_origins(p: dict) -> list[dict]:
+    """Each source origin of a packet with its OWN metal, stones and pieces.
+
+    Uses per-origin composition fields when present; otherwise (legacy packets)
+    apportions the packet-level stones/pieces across origins by metal share.
+    """
+    comp = p.get("composition", []) or []
+    total = sum(float(c.get("metal_g", 0) or 0) for c in comp) or 1.0
+    has_fields = any(("stone_weight_g" in c) or ("stone_count" in c) or ("pieces" in c) for c in comp)
+    out = []
+    for c in comp:
+        metal = float(c.get("metal_g", 0) or 0)
+        if has_fields:
+            out.append({
+                "bag_id": c["bag_id"],
+                "design_name": c.get("design_name"),
+                "metal_g": metal,
+                "stone_count": float(c.get("stone_count", 0) or 0),
+                "stone_weight_g": float(c.get("stone_weight_g", 0) or 0),
+                "pieces": float(c.get("pieces", 0) or 0),
+            })
+        else:
+            share = metal / total
+            out.append({
+                "bag_id": c["bag_id"],
+                "design_name": c.get("design_name"),
+                "metal_g": metal,
+                "stone_count": round(float(p.get("stone_count", 0) or 0) * share, 4),
+                "stone_weight_g": round(float(p.get("stone_weight_g", 0) or 0) * share, 4),
+                "pieces": round(float(p.get("pieces", 0) or 0) * share),
+            })
+    return out
 
 
 async def next_bag_no(workspace: str, metal: str) -> str:
@@ -370,11 +423,51 @@ async def create_bag(body: BagIn, workspace: str = Query(REAL), user: dict = Dep
     val_metal(body.metal)
     if body.issued_metal_g <= 0:
         raise HTTPException(status_code=400, detail="Issued metal must be greater than 0")
-    # Idempotent retry: if this client submission already created a bag, return it
-    # instead of creating a duplicate (survives an interrupted/re-auth submit).
+    async def ensure_initial_packet(bag_doc):
+        """Create the bag's initial packet only if it is missing (idempotent self-heal)."""
+        ws = bag_doc["workspace"]
+        pno = f"{bag_doc['bag_no']}-P1"
+        first_step = await db.steps.find_one({"workspace": ws, "active": True}, {"_id": 0}, sort=[("order", 1)])
+        packet = {
+            "id": new_id(),
+            "packet_no": pno,
+            "workspace": ws,
+            "metal": bag_doc["metal"],
+            "bag_ids": [bag_doc["id"]],
+            "composition": [{
+                "bag_id": bag_doc["id"],
+                "design_name": bag_doc.get("design_name"),
+                "metal_g": float(bag_doc["issued_metal_g"]),
+                "stone_count": float(bag_doc.get("issued_stones_count", 0) or 0),
+                "stone_weight_g": float(bag_doc.get("issued_stones_weight_g", 0) or 0),
+                "pieces": 0,
+            }],
+            "current_step_id": first_step["id"] if first_step else None,
+            "metal_weight_g": float(bag_doc["issued_metal_g"]),
+            "stone_weight_g": float(bag_doc.get("issued_stones_weight_g", 0) or 0),
+            "stone_count": float(bag_doc.get("issued_stones_count", 0) or 0),
+            "pieces": 0,
+            "photos": list(bag_doc.get("photos", []) or []),
+            "karigar_id": bag_doc.get("karigar_id"),
+            "status": "active",
+            "parent_ids": [],
+            "qc_status": "none",
+            "created_by": user["id"],
+            "created_at": now_iso(),
+            "history": [history_entry(user, "created", "Initial packet from bag issue")],
+        }
+        await db.packets.update_one(
+            {"workspace": ws, "packet_no": pno},
+            {"$setOnInsert": dict(packet)},
+            upsert=True,
+        )
+
+    # Idempotent retry: if this client submission already created a bag, make sure its
+    # initial packet exists too, then return it (survives an interrupted/re-auth submit).
     if body.client_token:
         existing = await db.bags.find_one({"client_token": body.client_token}, {"_id": 0})
         if existing:
+            await ensure_initial_packet(existing)
             return existing
     bag_no = await next_bag_no(workspace, body.metal)
     bag_id = new_id()
@@ -402,37 +495,14 @@ async def create_bag(body: BagIn, workspace: str = Query(REAL), user: dict = Dep
         bag["client_token"] = body.client_token
     try:
         await db.bags.insert_one(dict(bag))
+        effective = bag
     except DuplicateKeyError:
         # A concurrent retry with the same client_token already created the bag.
-        existing = await db.bags.find_one({"client_token": body.client_token}, {"_id": 0})
-        if existing:
-            return existing
-        raise
-
-    first_step = await db.steps.find_one({"workspace": workspace, "active": True}, {"_id": 0}, sort=[("order", 1)])
-    packet = {
-        "id": new_id(),
-        "packet_no": f"{bag_no}-P1",
-        "workspace": workspace,
-        "metal": body.metal,
-        "bag_ids": [bag_id],
-        "composition": [{"bag_id": bag_id, "metal_g": float(body.issued_metal_g)}],
-        "current_step_id": first_step["id"] if first_step else None,
-        "metal_weight_g": float(body.issued_metal_g),
-        "stone_weight_g": float(body.issued_stones_weight_g or 0),
-        "stone_count": float(body.issued_stones_count or 0),
-        "pieces": 0,
-        "photos": list(body.photos),
-        "karigar_id": body.karigar_id,
-        "status": "active",
-        "parent_ids": [],
-        "qc_status": "none",
-        "created_by": user["id"],
-        "created_at": now_iso(),
-        "history": [history_entry(user, "created", "Initial packet from bag issue")],
-    }
-    await db.packets.insert_one(dict(packet))
-    return clean(bag)
+        effective = await db.bags.find_one({"client_token": body.client_token}, {"_id": 0})
+        if not effective:
+            raise
+    await ensure_initial_packet(effective)
+    return clean(effective)
 
 
 @api.get("/bags/{bag_id}")
@@ -708,26 +778,59 @@ async def move_packet(packet_id: str, body: MoveIn, user: dict = Depends(get_cur
 
 @api.post("/movements/{movement_id}/approve")
 async def approve_movement(movement_id: str, user: dict = Depends(require_roles(ROLE_ADMIN, ROLE_MANAGER))):
-    mv = await db.movements.find_one({"id": movement_id, "status": "pending_approval"}, {"_id": 0})
+    mv = await db.movements.find_one({"id": movement_id}, {"_id": 0})
     if not mv:
-        raise HTTPException(status_code=404, detail="Pending adjustment not found")
+        raise HTTPException(status_code=404, detail="Adjustment not found")
+    if mv.get("status") == "rejected":
+        raise HTTPException(status_code=400, detail="This adjustment was already rejected")
     pkt = await db.packets.find_one({"id": mv["packet_id"]}, {"_id": 0})
-    if not pkt or pkt["status"] != "active":
-        raise HTTPException(status_code=400, detail="Packet is no longer active")
-    # Revalidate that the packet still matches the balance/state used to calculate
-    # the adjustment. If it changed, the stale reading must be re-entered.
-    if abs(float(pkt["metal_weight_g"]) - float(mv["previous_weight_g"])) > 1e-6 or pkt.get("current_step_id") != mv.get("from_step_id"):
+    if not pkt:
+        raise HTTPException(status_code=400, detail="Packet not found")
+
+    output = float(mv["output_weight_g"])
+    previous = float(mv["previous_weight_g"])
+    to_step = mv.get("to_step_id")
+    from_step = mv.get("from_step_id")
+    cur = float(pkt["metal_weight_g"])
+
+    # Idempotent / resumable: if the packet already reflects this movement's output,
+    # the posting is done — just make sure the movement is marked posted and return.
+    already_applied = pkt.get("current_step_id") == to_step and abs(cur - output) < 1e-6
+    if already_applied:
+        if mv.get("status") != "posted":
+            await db.movements.update_one(
+                {"id": movement_id},
+                {"$set": {"status": "posted", "approved": True, "approved_by": user["id"], "approved_by_name": user["name"], "approved_at": mv.get("approved_at") or now_iso()}},
+            )
+        return {"ok": True, "already_applied": True}
+
+    # Not yet applied: the packet must still match the balance/state used to calculate
+    # the adjustment. If it changed, the stale reading must be rejected and re-entered.
+    matches_reading = pkt["status"] == "active" and abs(cur - previous) < 1e-6 and pkt.get("current_step_id") == from_step
+    if not matches_reading:
         raise HTTPException(status_code=409, detail="Packet changed since this reading was taken — reject and re-enter the adjustment")
-    # Atomically CLAIM the movement (pending -> posted) so two approvals can't both post.
-    claimed = await db.movements.find_one_and_update(
-        {"id": movement_id, "status": "pending_approval"},
-        {"$set": {"status": "posted", "approved": True, "approved_by": user["id"], "approved_by_name": user["name"], "approved_at": now_iso()}},
-        return_document=ReturnDocument.BEFORE,
-    )
-    if not claimed:
-        raise HTTPException(status_code=404, detail="Pending adjustment not found")
+
+    # Claim the movement (pending -> posted) so two approvals can't both post. A movement
+    # already 'posted' here means an earlier approval was interrupted before updating the
+    # packet; we simply resume and finish the packet update below.
+    if mv.get("status") == "pending_approval":
+        claimed = await db.movements.find_one_and_update(
+            {"id": movement_id, "status": "pending_approval"},
+            {"$set": {"status": "posted", "approved": True, "approved_by": user["id"], "approved_by_name": user["name"], "approved_at": now_iso()}},
+            return_document=ReturnDocument.BEFORE,
+        )
+        if not claimed:
+            # Someone else claimed it; if they already applied it we're done.
+            fresh = await db.packets.find_one({"id": pkt["id"]}, {"_id": 0})
+            if fresh and fresh.get("current_step_id") == to_step and abs(float(fresh["metal_weight_g"]) - output) < 1e-6:
+                return {"ok": True, "already_applied": True}
+
     mv["_history_detail"] = f"Adjustment {mv['opening_difference_g']:+} g approved by {user['name']}; process loss {mv['process_loss_g']} g"
-    await db.packets.update_one({"id": pkt["id"]}, _apply_move_posting(pkt["id"], pkt, mv, user))
+    # current_step_id filter guarantees the output posts exactly once even on a retry.
+    await db.packets.update_one(
+        {"id": pkt["id"], "current_step_id": from_step},
+        _apply_move_posting(pkt["id"], pkt, mv, user),
+    )
     return {"ok": True}
 
 
@@ -765,12 +868,34 @@ async def repack_packet(packet_id: str, body: RepackIn, user: dict = Depends(get
     update = {}
     if body.photos:
         update["photos"] = (pkt.get("photos") or []) + body.photos
+    new_sw = float(body.stone_weight_g) if body.stone_weight_g is not None else float(pkt.get("stone_weight_g", 0) or 0)
+    new_sc = float(body.stone_count) if body.stone_count is not None else float(pkt.get("stone_count", 0) or 0)
+    new_p = float(body.pieces) if body.pieces is not None else float(pkt.get("pieces", 0) or 0)
     if body.stone_weight_g is not None:
-        update["stone_weight_g"] = float(body.stone_weight_g)
+        update["stone_weight_g"] = new_sw
     if body.stone_count is not None:
-        update["stone_count"] = float(body.stone_count)
+        update["stone_count"] = new_sc
     if body.pieces is not None:
-        update["pieces"] = float(body.pieces)
+        update["pieces"] = new_p
+    # Keep the per-origin composition in step with operator-entered stones/pieces so
+    # they flow through merge / split / dispatch for this origin.
+    if body.stone_weight_g is not None or body.stone_count is not None or body.pieces is not None:
+        comp = pkt.get("composition", []) or []
+        total = sum(float(c.get("metal_g", 0) or 0) for c in comp) or 1.0
+        multi = len(comp) > 1
+        new_comp = []
+        for c in comp:
+            share = float(c.get("metal_g", 0) or 0) / total
+            new_comp.append({
+                "bag_id": c["bag_id"],
+                "design_name": c.get("design_name"),
+                "metal_g": float(c.get("metal_g", 0) or 0),
+                "stone_count": round(new_sc * share, 4) if multi else new_sc,
+                "stone_weight_g": round(new_sw * share, 4) if multi else new_sw,
+                "pieces": round(new_p * share) if multi else new_p,
+            })
+        if new_comp:
+            update["composition"] = new_comp
     await db.packets.update_one(
         {"id": packet_id},
         {"$set": update, "$push": {"history": history_entry(user, "repacked", body.note or "Repacked with fresh photo")}},
@@ -794,21 +919,11 @@ class SplitIn(BaseModel):
 @api.post("/packets/{packet_id}/split")
 async def split_packet(packet_id: str, body: SplitIn, user: dict = Depends(get_current_user)):
     pkt = await get_packet_or_404(packet_id)
-    if pkt["status"] != "active":
+    if pkt["status"] not in ("active", "split"):
         raise HTTPException(status_code=400, detail="Only active packets can be split")
     children = [c for c in body.children if c.metal_g > 0 or c.stone_count > 0 or c.pieces > 0]
     if len(children) < 1:
         raise HTTPException(status_code=400, detail="Enter at least one child packet")
-
-    # Atomically CLAIM the parent (active -> split) so a double-submit / interrupted
-    # retry can never post the split twice. Only the winning request proceeds.
-    pkt = await db.packets.find_one_and_update(
-        {"id": packet_id, "status": "active"},
-        {"$set": {"status": "split"}},
-        return_document=ReturnDocument.BEFORE,
-    )
-    if not pkt:
-        raise HTTPException(status_code=409, detail="This packet was already split or is no longer active")
 
     p_m = float(pkt["metal_weight_g"])
     p_sw = float(pkt.get("stone_weight_g", 0) or 0)
@@ -825,18 +940,35 @@ async def split_packet(packet_id: str, body: SplitIn, user: dict = Depends(get_c
     rem_sc = p_sc - s_sc
     rem_p = p_p - s_p
     if rem_m < -1e-6 or rem_sw < -1e-6 or rem_sc < -1e-6 or rem_p < -1e-6:
-        # Release the claim so the operator can re-enter valid quantities.
-        await db.packets.update_one({"id": packet_id}, {"$set": {"status": "active"}})
         raise HTTPException(status_code=400, detail="Children exceed the packet's metal, stones or pieces")
+
+    parent_comp = pkt.get("composition", [])
+
+    def child_comp(metal_g, stone_c, stone_w, pieces):
+        base = scale_composition(parent_comp, float(metal_g))
+        multi = len(base) > 1
+        total = sum(e["metal_g"] for e in base) or 1.0
+        out = []
+        for e in base:
+            share = e["metal_g"] / total
+            out.append({
+                "bag_id": e["bag_id"],
+                "design_name": e.get("design_name"),
+                "metal_g": e["metal_g"],
+                "stone_count": round(stone_c * share, 4) if multi else float(stone_c),
+                "stone_weight_g": round(stone_w * share, 4) if multi else float(stone_w),
+                "pieces": round(pieces * share) if multi else float(pieces),
+            })
+        return out
 
     def make_child(label, metal_g, stone_w, stone_c, pieces, suffix):
         return {
-            "id": new_id(),
+            "id": f"{packet_id}:{suffix}",  # deterministic -> idempotent retry
             "packet_no": f"{pkt['packet_no']}.{suffix}",
             "workspace": pkt["workspace"],
             "metal": pkt["metal"],
             "bag_ids": list(pkt["bag_ids"]),
-            "composition": scale_composition(pkt["composition"], float(metal_g)),
+            "composition": child_comp(float(metal_g), float(stone_c), float(stone_w), float(pieces)),
             "current_step_id": pkt.get("current_step_id"),
             "metal_weight_g": round(float(metal_g), 4),
             "stone_weight_g": round(float(stone_w), 4),
@@ -848,31 +980,43 @@ async def split_packet(packet_id: str, body: SplitIn, user: dict = Depends(get_c
             "parent_ids": [packet_id],
             "qc_status": "none",
             "label": label,
-            "is_mixed": len(pkt["composition"]) > 1,
+            "is_mixed": len(parent_comp) > 1,
             "created_by": user["id"],
             "created_at": now_iso(),
             "history": [history_entry(user, "created", f"Split from {pkt['packet_no']}")],
         }
 
-    created = []
-    for i, child in enumerate(children):
-        doc = make_child(child.label, child.metal_g, child.stone_weight_g, child.stone_count, child.pieces, chr(97 + i))
-        await db.packets.insert_one(dict(doc))
-        created.append(clean(doc))
+    # Build all child docs (plus any retained remainder) first.
+    docs = [make_child(c.label, c.metal_g, c.stone_weight_g, c.stone_count, c.pieces, chr(97 + i)) for i, c in enumerate(children)]
+    has_remainder = rem_m > 1e-6 or rem_sw > 1e-6 or rem_sc > 1e-6 or rem_p > 1e-6
+    if has_remainder:
+        rem = make_child("Remainder / बचा", rem_m, rem_sw, rem_sc, rem_p, chr(97 + len(children)))
+        rem["history"] = [history_entry(user, "created", f"Retained remainder from {pkt['packet_no']}")]
+        docs.append(rem)
 
-    # Preserve any physical remainder as a live packet — never silent loss.
-    remainder = None
-    if rem_m > 1e-6 or rem_sw > 1e-6 or rem_sc > 1e-6 or rem_p > 1e-6:
-        remainder = make_child("Remainder / बचा", rem_m, rem_sw, rem_sc, rem_p, f"{chr(97 + len(children))}")
-        remainder["history"] = [history_entry(user, "created", f"Retained remainder from {pkt['packet_no']}")]
-        await db.packets.insert_one(dict(remainder))
-        remainder = clean(remainder)
+    # Write children idempotently (deterministic id + unique packet_no) BEFORE retiring
+    # the parent, so an interrupted run is safely resolved by a normal retry.
+    for doc in docs:
+        try:
+            await db.packets.update_one(
+                {"workspace": doc["workspace"], "packet_no": doc["packet_no"]},
+                {"$setOnInsert": dict(doc)},
+                upsert=True,
+            )
+        except DuplicateKeyError:
+            pass
 
-    await db.packets.update_one(
-        {"id": packet_id},
-        {"$push": {"history": history_entry(user, "split", f"Into {len(created)} packets" + (" + remainder" if remainder else ""))}},
+    # Now atomically retire the parent. If it was already retired (concurrent/retry),
+    # the children above are already in place, so return them idempotently.
+    flipped = await db.packets.find_one_and_update(
+        {"id": packet_id, "status": "active"},
+        {"$set": {"status": "split"}, "$push": {"history": history_entry(user, "split", f"Into {len(children)} packets" + (" + remainder" if has_remainder else ""))}},
+        return_document=ReturnDocument.AFTER,
     )
-    return {"parent_id": packet_id, "children": created, "remainder": remainder}
+    created_docs = await db.packets.find({"parent_ids": packet_id}, {"_id": 0}).sort("packet_no", 1).to_list(100)
+    children_out = [c for c in created_docs if not str(c.get("label", "")).startswith("Remainder")]
+    remainder_out = next((c for c in created_docs if str(c.get("label", "")).startswith("Remainder")), None)
+    return {"parent_id": packet_id, "children": children_out, "remainder": remainder_out, "already_done": flipped is None}
 
 
 class MergeIn(BaseModel):
@@ -897,34 +1041,49 @@ async def merge_packets(body: MergeIn, workspace: str = Query(REAL), metal: str 
         if p["metal"] != metal or p["workspace"] != workspace:
             raise HTTPException(status_code=400, detail="All packets must share the same metal and workspace")
 
-    comp_map: dict[str, float] = {}
-    metal_total = 0.0
-    stone_w = 0.0
-    stone_c = 0.0
-    pieces_total = 0.0
+    # Combine each parent's ORIGINS so per-bag metal, stones and pieces are preserved
+    # (a merged packet must remember that only the stone-set bag carried stones).
+    comp_map: dict[str, dict] = {}
     bag_ids: set[str] = set()
     for p in parents:
-        metal_total += float(p["metal_weight_g"])
-        stone_w += float(p.get("stone_weight_g", 0) or 0)
-        stone_c += float(p.get("stone_count", 0) or 0)
-        pieces_total += float(p.get("pieces", 0) or 0)
-        for c in p["composition"]:
-            comp_map[c["bag_id"]] = round(comp_map.get(c["bag_id"], 0) + float(c["metal_g"]), 4)
+        for o in packet_origins(p):
+            e = comp_map.setdefault(o["bag_id"], {"metal": 0.0, "sc": 0.0, "sw": 0.0, "pc": 0.0, "design": o.get("design_name")})
+            e["metal"] += o["metal_g"]
+            e["sc"] += o["stone_count"]
+            e["sw"] += o["stone_weight_g"]
+            e["pc"] += o["pieces"]
         bag_ids.update(p["bag_ids"])
 
-    composition = [{"bag_id": k, "metal_g": v} for k, v in comp_map.items()]
+    composition = [
+        {"bag_id": k, "design_name": v["design"], "metal_g": round(v["metal"], 4),
+         "stone_count": round(v["sc"], 4), "stone_weight_g": round(v["sw"], 4), "pieces": round(v["pc"])}
+        for k, v in comp_map.items()
+    ]
+    metal_total = round(sum(v["metal"] for v in comp_map.values()), 4)
+    stone_w = round(sum(v["sw"] for v in comp_map.values()), 4)
+    stone_c = round(sum(v["sc"] for v in comp_map.values()), 4)
+    pieces_total = round(sum(v["pc"] for v in comp_map.values()))
     is_mixed = len(composition) > 1
+
+    # Deterministic id so an interrupted/retried merge resolves to one merged packet.
+    merged_id = "merge:" + ":".join(sorted(body.packet_ids))
+    existing_merge = await db.packets.find_one({"id": merged_id}, {"_id": 0})
+    if existing_merge:
+        for pid in body.packet_ids:
+            await db.packets.update_one({"id": pid, "status": "active"}, {"$set": {"status": "merged", "merged_into": merged_id}, "$push": {"history": history_entry(user, "merged", f"Into {existing_merge['packet_no']}")}})
+        return existing_merge
+
     count = await db.packets.count_documents({"workspace": workspace, "metal": metal})
     merged = {
-        "id": new_id(),
+        "id": merged_id,
         "packet_no": f"MIX-{count + 1:04d}" if is_mixed else f"MRG-{count + 1:04d}",
         "workspace": workspace,
         "metal": metal,
         "bag_ids": list(bag_ids),
         "composition": composition,
         "current_step_id": body.to_step_id or parents[0].get("current_step_id"),
-        "metal_weight_g": round(metal_total, 4),
-        "stone_weight_g": round(stone_w, 4),
+        "metal_weight_g": metal_total,
+        "stone_weight_g": stone_w,
         "stone_count": stone_c,
         "pieces": pieces_total,
         "photos": [],
@@ -937,13 +1096,16 @@ async def merge_packets(body: MergeIn, workspace: str = Query(REAL), metal: str 
         "created_at": now_iso(),
         "history": [history_entry(user, "created", f"Merged from {len(parents)} packets")],
     }
-    await db.packets.insert_one(dict(merged))
+    try:
+        await db.packets.update_one({"id": merged_id}, {"$setOnInsert": dict(merged)}, upsert=True)
+    except DuplicateKeyError:
+        pass
     for pid in body.packet_ids:
         await db.packets.update_one(
-            {"id": pid},
-            {"$set": {"status": "merged", "merged_into": merged["id"]}, "$push": {"history": history_entry(user, "merged", f"Into {merged['packet_no']}")}},
+            {"id": pid, "status": "active"},
+            {"$set": {"status": "merged", "merged_into": merged_id}, "$push": {"history": history_entry(user, "merged", f"Into {merged['packet_no']}")}},
         )
-    return clean(merged)
+    return clean(await db.packets.find_one({"id": merged_id}, {"_id": 0}))
 
 
 class HandoverIn(BaseModel):
@@ -1024,6 +1186,7 @@ class RecoveryIn(BaseModel):
     recovered_g: float
     source: str = ""
     purity: Optional[str] = None
+    bag_ids: Optional[List[str]] = None   # the identified collection's contributing bags
     note: str = ""
 
 
@@ -1033,9 +1196,11 @@ async def create_recovery(body: RecoveryIn, workspace: str = Query(REAL), metal:
     val_metal(metal)
     if body.recovered_g <= 0:
         raise HTTPException(status_code=400, detail="Recovered metal must be greater than 0")
-    eligible = await eligible_bags_for_recovery(workspace, metal, body.purity)
+    selected = [b for b in (body.bag_ids or []) if b]
+    eligible = await eligible_bags_for_recovery(workspace, metal, body.purity, bag_ids=selected or None)
     if not eligible:
-        raise HTTPException(status_code=400, detail="No bags with outstanding loss to allocate against")
+        detail = "None of the selected bags have outstanding loss to allocate against" if selected else "No bags with outstanding loss to allocate against"
+        raise HTTPException(status_code=400, detail=detail)
     allocations, leftover = allocate_recovery(float(body.recovered_g), eligible)
     doc = {
         "id": new_id(),
@@ -1044,6 +1209,7 @@ async def create_recovery(body: RecoveryIn, workspace: str = Query(REAL), metal:
         "purity": body.purity,
         "source": body.source or "",
         "recovered_g": float(body.recovered_g),
+        "eligible_bag_ids": [b["bag_id"] for b in eligible],
         "allocations": allocations,
         "unallocated_g": leftover,
         "note": body.note or "",
@@ -1197,18 +1363,20 @@ async def delete_payment(payment_id: str, user: dict = Depends(get_current_user)
 # ===========================================================================
 class DeliveryLine(BaseModel):
     packet_id: str
+    bag_id: Optional[str] = None          # per-origin line (for mixed packets)
     gross_weight_g: float
     items_count: int = 0
 
 
 class DeliveryIn(BaseModel):
-    lines: List[DeliveryLine] = Field(default_factory=list)  # per-packet actual measurements
+    lines: List[DeliveryLine] = Field(default_factory=list)  # per-packet / per-origin actuals
     packet_ids: List[str] = Field(default_factory=list)      # simple mode (defaults used)
     items_count: int = 0        # legacy single-packet total
     gross_weight_g: float = 0   # legacy single-packet total
     showroom: str = ""
     note: str = ""
     bag_id: Optional[str] = None
+    client_token: Optional[str] = None   # idempotency key for safe retries
 
 
 async def refresh_bag_status(bag_id: str, user: dict) -> None:
@@ -1252,16 +1420,32 @@ async def create_delivery(body: DeliveryIn, workspace: str = Query(REAL), metal:
         raise HTTPException(status_code=400, detail="Select at least one packet to dispatch")
     seen: set = set()
     packet_ids = [p for p in packet_ids if not (p in seen or seen.add(p))]
+    token = (body.client_token or "").strip() or None
+
+    # Retry short-circuit: if this exact submission already produced a delivery, re-assert
+    # its packets are in transit (idempotent) and return it — never a second shipment.
+    if token:
+        existing = await db.deliveries.find_one({"workspace": workspace, "metal": metal, "client_token": token}, {"_id": 0})
+        if existing:
+            for pid in existing.get("packet_ids", []):
+                await db.packets.update_one({"id": pid, "status": "active"}, {"$set": {"status": "in_transit", "dispatch_token": token}})
+            for a in existing.get("allocations", []):
+                await refresh_bag_status(a["bag_id"], user)
+            return clean(existing)
 
     # Atomically CLAIM each packet (active + QC pass -> in_transit) BEFORE building the
-    # delivery, so a double-submit / interrupted retry cannot create duplicate shipments
-    # for the same goods. If any packet can't be claimed, revert the ones already claimed.
+    # delivery, so a concurrent double-submit cannot create duplicate shipments. When a
+    # client_token is supplied, also re-claim this operation's own orphaned in_transit
+    # packets (left by an interrupted earlier attempt) so a normal retry safely resolves.
     claimed: list = []
     try:
         for pid in packet_ids:
+            cond: list = [{"status": "active", "qc_status": "pass"}]
+            if token:
+                cond.append({"status": "in_transit", "dispatch_token": token})
             doc = await db.packets.find_one_and_update(
-                {"id": pid, "status": "active", "qc_status": "pass"},
-                {"$set": {"status": "in_transit"}},
+                {"id": pid, "$or": cond},
+                {"$set": {"status": "in_transit", "dispatch_token": token}},
                 return_document=ReturnDocument.BEFORE,
             )
             if not doc:
@@ -1271,27 +1455,22 @@ async def create_delivery(body: DeliveryIn, workspace: str = Query(REAL), metal:
             claimed.append(doc)
     except HTTPException:
         for d in claimed:
-            await db.packets.update_one({"id": d["id"], "status": "in_transit"}, {"$set": {"status": "active"}})
+            await db.packets.update_one({"id": d["id"]}, {"$set": {"status": "active"}, "$unset": {"dispatch_token": ""}})
         raise
 
-    packets = claimed
-    pkt_map = {p["id"]: p for p in packets}
+    packets = await db.packets.find({"id": {"$in": packet_ids}}, {"_id": 0}).to_list(500)
     rate = await labour_rate_for(workspace, metal)
 
-    # Resolve each packet's finished gross + item count (operator's actual measurements,
-    # defaulting to the packet's own metal+stones and piece count).
-    line_map: dict[str, tuple] = {}
-    if body.lines:
-        for l in body.lines:
-            line_map[l.packet_id] = (float(l.gross_weight_g or 0), int(l.items_count or 0))
-    else:
-        for p in packets:
-            line_map[p["id"]] = (round(float(p.get("metal_weight_g", 0) or 0) + float(p.get("stone_weight_g", 0) or 0), 4), int(p.get("pieces", 0) or 0))
-        if len(packets) == 1 and (body.gross_weight_g or body.items_count):
-            only = packets[0]["id"]
-            line_map[only] = (float(body.gross_weight_g or line_map[only][0]), int(body.items_count or line_map[only][1]))
+    # Explicit per-origin lines keyed by (packet, bag); a bag-less line maps to a
+    # single-origin packet; legacy single-packet totals still supported.
+    explicit: dict[tuple, tuple] = {}
+    single_line: dict[str, tuple] = {}
+    for l in body.lines:
+        if l.bag_id:
+            explicit[(l.packet_id, l.bag_id)] = (float(l.gross_weight_g or 0), int(l.items_count or 0))
+        else:
+            single_line[l.packet_id] = (float(l.gross_weight_g or 0), int(l.items_count or 0))
 
-    # Carry each origin's ACTUAL metal, stones, finished gross and items into the lines.
     bag_acc: dict[str, dict] = {}
     needs_review = False
 
@@ -1299,31 +1478,33 @@ async def create_delivery(body: DeliveryIn, workspace: str = Query(REAL), metal:
         return bag_acc.setdefault(bid, {"metal": 0.0, "stone_w": 0.0, "stone_c": 0.0, "gross": 0.0, "items": 0.0, "packet_ids": []})
 
     for p in packets:
-        g, it = line_map[p["id"]]
-        comp = p.get("composition", [])
-        total_metal = sum(float(c.get("metal_g", 0) or 0) for c in comp) or 1.0
-        if len(comp) <= 1:
-            bid = comp[0]["bag_id"] if comp else p.get("bag_id")
-            a = acc_for(bid)
-            a["metal"] += float(comp[0]["metal_g"]) if comp else 0.0
-            a["stone_w"] += float(p.get("stone_weight_g", 0) or 0)
-            a["stone_c"] += float(p.get("stone_count", 0) or 0)
+        origins = packet_origins(p)
+        mixed = len(origins) > 1
+        comp = p.get("composition", []) or []
+        legacy_mixed = mixed and not any(("stone_weight_g" in c) or ("stone_count" in c) or ("pieces" in c) for c in comp)
+        if legacy_mixed and not any((p["id"], o["bag_id"]) in explicit for o in origins):
+            needs_review = True
+        for o in origins:
+            key = (p["id"], o["bag_id"])
+            default_g = round(float(o["metal_g"]) + float(o["stone_weight_g"]), 4)
+            default_it = int(round(float(o["pieces"])))
+            if key in explicit:
+                g, it = explicit[key]
+            elif (not mixed) and p["id"] in single_line:
+                g, it = single_line[p["id"]]
+            elif (not mixed) and len(packets) == 1 and (body.gross_weight_g or body.items_count):
+                g = float(body.gross_weight_g or default_g)
+                it = int(body.items_count or default_it)
+            else:
+                g, it = default_g, default_it
+            a = acc_for(o["bag_id"])
+            a["metal"] += float(o["metal_g"])
+            a["stone_w"] += float(o["stone_weight_g"])
+            a["stone_c"] += float(o["stone_count"])
             a["gross"] += g
             a["items"] += it
-            a["packet_ids"].append(p["id"])
-        else:
-            # Mixed packet spanning bags: split by metal share and flag for review.
-            needs_review = True
-            for c in comp:
-                share = float(c.get("metal_g", 0) or 0) / total_metal
-                a = acc_for(c["bag_id"])
-                a["metal"] += float(c.get("metal_g", 0) or 0)
-                a["stone_w"] += float(p.get("stone_weight_g", 0) or 0) * share
-                a["stone_c"] += float(p.get("stone_count", 0) or 0) * share
-                a["gross"] += g * share
-                a["items"] += it * share
-                if p["id"] not in a["packet_ids"]:
-                    a["packet_ids"].append(p["id"])
+            if p["id"] not in a["packet_ids"]:
+                a["packet_ids"].append(p["id"])
 
     bag_ids = list(bag_acc.keys())
     bags = await db.bags.find({"id": {"$in": bag_ids}}, {"_id": 0, "id": 1, "bag_no": 1, "design_name": 1}).to_list(200)
@@ -1375,9 +1556,17 @@ async def create_delivery(body: DeliveryIn, workspace: str = Query(REAL), metal:
         "created_by_name": user["name"],
         "created_at": now_iso(),
     }
-    await db.deliveries.insert_one(dict(doc))
+    if token:
+        doc["client_token"] = token
+    try:
+        await db.deliveries.insert_one(dict(doc))
+    except DuplicateKeyError:
+        # Concurrent same-token insert won the race; return that delivery.
+        existing = await db.deliveries.find_one({"workspace": workspace, "metal": metal, "client_token": token}, {"_id": 0})
+        if existing:
+            return clean(existing)
+        raise
 
-    # Packets were already atomically claimed as in_transit above — just record history.
     for pid in packet_ids:
         await db.packets.update_one(
             {"id": pid},

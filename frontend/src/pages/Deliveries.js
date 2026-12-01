@@ -105,13 +105,15 @@ function NewDeliveryDialog({ onDone }) {
   const [bagMap, setBagMap] = useState({});
   const [rate, setRate] = useState(0);
   const [selected, setSelected] = useState([]);
-  const [lines, setLines] = useState({}); // packet_id -> {gross, items}
+  const [lines, setLines] = useState({}); // `${packet_id}|${bag_id}` -> {gross, items}
   const [showroom, setShowroom] = useState('');
   const [busy, setBusy] = useState(false);
+  const [token, setToken] = useState('');
 
   useEffect(() => {
     if (!open) return;
     setSelected([]); setLines({}); setShowroom('');
+    setToken((typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now() + Math.random()));
     Promise.all([
       api.get('/deliveries/eligible', { params: { workspace, metal } }),
       api.get('/bags', { params: { workspace, metal } }),
@@ -123,37 +125,50 @@ function NewDeliveryDialog({ onDone }) {
     }).catch((e) => toast.error(apiError(e)));
   }, [open, workspace, metal]);
 
-  const defaultLine = (p) => ({ gross: String(Math.round(((p.metal_weight_g || 0) + (p.stone_weight_g || 0)) * 1000) / 1000), items: String(p.pieces || 0) });
+  // Each source origin of a packet carries its OWN metal, stones and pieces.
+  const packetOrigins = useCallback((p) => {
+    const comp = p.composition || [];
+    const total = comp.reduce((s, c) => s + Number(c.metal_g || 0), 0) || 1;
+    const hasFields = comp.some((c) => 'stone_weight_g' in c || 'stone_count' in c || 'pieces' in c);
+    return comp.map((c) => {
+      const mg = Number(c.metal_g || 0);
+      if (hasFields) return { bag_id: c.bag_id, metal: mg, stone_w: Number(c.stone_weight_g || 0), stone_c: Number(c.stone_count || 0), pieces: Number(c.pieces || 0) };
+      const share = mg / total;
+      return { bag_id: c.bag_id, metal: mg, stone_w: Number(p.stone_weight_g || 0) * share, stone_c: Number(p.stone_count || 0) * share, pieces: Math.round(Number(p.pieces || 0) * share) };
+    });
+  }, []);
+
+  const defaultLine = (o) => ({ gross: String(Math.round((o.metal + o.stone_w) * 1000) / 1000), items: String(o.pieces || 0) });
+  const lineKey = (pid, bid) => `${pid}|${bid}`;
 
   const toggle = (p) => {
     setSelected((prev) => {
-      if (prev.includes(p.id)) { const n = { ...lines }; delete n[p.id]; setLines(n); return prev.filter((x) => x !== p.id); }
-      setLines((l) => ({ ...l, [p.id]: defaultLine(p) }));
+      const origins = packetOrigins(p);
+      if (prev.includes(p.id)) {
+        setLines((l) => { const n = { ...l }; origins.forEach((o) => delete n[lineKey(p.id, o.bag_id)]); return n; });
+        return prev.filter((x) => x !== p.id);
+      }
+      setLines((l) => { const n = { ...l }; origins.forEach((o) => { n[lineKey(p.id, o.bag_id)] = defaultLine(o); }); return n; });
       return [...prev, p.id];
     });
   };
-  const setLine = (id, k, v) => setLines((l) => ({ ...l, [id]: { ...l[id], [k]: v } }));
+  const setLine = (pid, bid, k, v) => setLines((l) => ({ ...l, [lineKey(pid, bid)]: { ...l[lineKey(pid, bid)], [k]: v } }));
 
   const selPackets = useMemo(() => packets.filter((p) => selected.includes(p.id)), [packets, selected]);
 
-  // Per-origin preview carrying each source's actual metal, stones, gross and items.
+  // Per-origin preview — each source's actual metal, stones, gross and items (no metal-share).
   const allocations = useMemo(() => {
     const acc = {};
     const bump = (bid) => (acc[bid] = acc[bid] || { metal: 0, stone_w: 0, gross: 0, items: 0 });
     selPackets.forEach((p) => {
-      const ln = lines[p.id] || defaultLine(p);
-      const g = Number(ln.gross || 0); const it = Number(ln.items || 0);
-      const comp = p.composition || [];
-      const totalMetal = comp.reduce((s, c) => s + Number(c.metal_g || 0), 0) || 1;
-      if (comp.length <= 1) {
-        const a = bump(comp[0]?.bag_id);
-        a.metal += Number(comp[0]?.metal_g || 0); a.stone_w += Number(p.stone_weight_g || 0); a.gross += g; a.items += it;
-      } else {
-        comp.forEach((c) => { const share = Number(c.metal_g || 0) / totalMetal; const a = bump(c.bag_id); a.metal += Number(c.metal_g || 0); a.stone_w += Number(p.stone_weight_g || 0) * share; a.gross += g * share; a.items += it * share; });
-      }
+      packetOrigins(p).forEach((o) => {
+        const ln = lines[lineKey(p.id, o.bag_id)] || defaultLine(o);
+        const a = bump(o.bag_id);
+        a.metal += o.metal; a.stone_w += o.stone_w; a.gross += Number(ln.gross || 0); a.items += Number(ln.items || 0);
+      });
     });
     return Object.entries(acc).map(([bid, a]) => ({ bag_id: bid, bag_no: bagMap[bid]?.bag_no || bid.slice(0, 6), metal: a.metal, stone_w: a.stone_w, gross: Math.round(a.gross * 10000) / 10000, items: Math.round(a.items), labour: Math.round((a.gross / 1000) * rate * 100) / 100 }));
-  }, [selPackets, lines, rate, bagMap]);
+  }, [selPackets, lines, rate, bagMap, packetOrigins]);
 
   const isMixed = allocations.length > 1;
   const grossTotal = allocations.reduce((s, a) => s + a.gross, 0);
@@ -163,8 +178,12 @@ function NewDeliveryDialog({ onDone }) {
     if (selected.length === 0) { toast.error(L('कम से कम एक पैकेट चुनें', 'Select at least one packet')); return; }
     setBusy(true);
     try {
-      const payload = { lines: selected.map((id) => ({ packet_id: id, gross_weight_g: Number(lines[id]?.gross || 0), items_count: Number(lines[id]?.items || 0) })), showroom };
-      await api.post('/deliveries', payload, { params: { workspace, metal } });
+      const payloadLines = [];
+      selPackets.forEach((p) => packetOrigins(p).forEach((o) => {
+        const ln = lines[lineKey(p.id, o.bag_id)] || defaultLine(o);
+        payloadLines.push({ packet_id: p.id, bag_id: o.bag_id, gross_weight_g: Number(ln.gross || 0), items_count: Number(ln.items || 0) });
+      }));
+      await api.post('/deliveries', { lines: payloadLines, showroom, client_token: token }, { params: { workspace, metal } });
       toast.success(L('भेजा गया (रास्ते में)', 'Dispatched (in transit)')); setOpen(false); onDone();
     } catch (e) { toast.error(apiError(e)); } finally { setBusy(false); }
   };
@@ -175,22 +194,31 @@ function NewDeliveryDialog({ onDone }) {
       <DialogContent className="max-w-xl">
         <DialogHeader><DialogTitle>{t('deliver')}</DialogTitle></DialogHeader>
         <div className="space-y-4">
-          <p className="text-xs text-muted-foreground">{L('सिर्फ़ QC पास किए सक्रिय पैकेट। हर पैकेट का असल ग्रॉस और आइटम दर्ज करें।', 'Only QC-passed active packets. Enter each packet\u2019s actual gross and item count.')}</p>
+          <p className="text-xs text-muted-foreground">{L('सिर्फ़ QC पास किए सक्रिय पैकेट। मिश्रित पैकेट के हर स्रोत बैग का असल ग्रॉस और आइटम दर्ज/पुष्टि करें।', 'Only QC-passed active packets. For a mixed packet, confirm each source bag\u2019s actual gross and item count.')}</p>
           <div>
             <p className="mb-2 text-sm font-medium">{L('भेजने योग्य पैकेट', 'Eligible packets')}</p>
             {packets.length === 0 ? <p className="text-sm text-muted-foreground">{L('कोई पात्र पैकेट नहीं (पहले QC पास करें)', 'No eligible packets (pass QC first)')}</p> : (
               <div className="max-h-56 space-y-2 overflow-y-auto pr-1">{packets.map((p) => {
                 const sel = selected.includes(p.id);
+                const origins = packetOrigins(p);
+                const mixed = origins.length > 1;
                 return (
                   <div key={p.id} className="rounded-lg border border-border p-2">
                     <label className="flex items-center gap-3">
                       <Checkbox checked={sel} onCheckedChange={() => toggle(p)} data-testid={`delivery-pkt-${p.packet_no}`} />
-                      <span className="text-sm">{p.packet_no} · {fmtG(p.metal_weight_g)}{p.stone_weight_g > 0 ? ` + ${L('नग', 'st')} ${fmtG(p.stone_weight_g)}` : ''} · <span className="text-muted-foreground">{(p.composition || []).map((c) => bagMap[c.bag_id]?.bag_no).filter(Boolean).join(', ')}</span></span>
+                      <span className="text-sm">{p.packet_no} · {fmtG(p.metal_weight_g)}{p.stone_weight_g > 0 ? ` + ${L('नग', 'st')} ${fmtG(p.stone_weight_g)}` : ''} · <span className="text-muted-foreground">{origins.map((o) => bagMap[o.bag_id]?.bag_no).filter(Boolean).join(', ')}</span></span>
                     </label>
                     {sel ? (
-                      <div className="mt-2 grid grid-cols-2 gap-2 pl-7">
-                        <div className="space-y-1"><Label className="text-xs">{L('तैयार ग्रॉस (g)', 'Finished gross (g)')}</Label><Input type="number" step="any" value={lines[p.id]?.gross || ''} onChange={(e) => setLine(p.id, 'gross', e.target.value)} className="h-10" data-testid={`delivery-gross-${p.packet_no}`} /></div>
-                        <div className="space-y-1"><Label className="text-xs">{L('आइटम', 'Items')}</Label><Input type="number" step="1" value={lines[p.id]?.items || ''} onChange={(e) => setLine(p.id, 'items', e.target.value)} className="h-10" data-testid={`delivery-items-${p.packet_no}`} /></div>
+                      <div className="mt-2 space-y-2 pl-7">
+                        {origins.map((o) => (
+                          <div key={o.bag_id} className="rounded-md bg-accent/30 p-2" data-testid={`delivery-origin-${p.packet_no}-${bagMap[o.bag_id]?.bag_no || o.bag_id.slice(0, 6)}`}>
+                            {mixed ? <p className="mb-1 text-xs font-medium">{bagMap[o.bag_id]?.bag_no || o.bag_id.slice(0, 6)} · {fmtG(o.metal)}{o.stone_w > 0 ? ` + ${L('नग', 'st')} ${fmtG(o.stone_w)}` : ''} · {o.pieces} {L('पीस', 'pc')}</p> : null}
+                            <div className="grid grid-cols-2 gap-2">
+                              <div className="space-y-1"><Label className="text-xs">{L('तैयार ग्रॉस (g)', 'Finished gross (g)')}</Label><Input type="number" step="any" value={lines[lineKey(p.id, o.bag_id)]?.gross || ''} onChange={(e) => setLine(p.id, o.bag_id, 'gross', e.target.value)} className="h-10" data-testid={`delivery-gross-${p.packet_no}-${bagMap[o.bag_id]?.bag_no || o.bag_id.slice(0, 6)}`} /></div>
+                              <div className="space-y-1"><Label className="text-xs">{L('आइटम', 'Items')}</Label><Input type="number" step="1" value={lines[lineKey(p.id, o.bag_id)]?.items || ''} onChange={(e) => setLine(p.id, o.bag_id, 'items', e.target.value)} className="h-10" data-testid={`delivery-items-${p.packet_no}-${bagMap[o.bag_id]?.bag_no || o.bag_id.slice(0, 6)}`} /></div>
+                            </div>
+                          </div>
+                        ))}
                       </div>
                     ) : null}
                   </div>
@@ -202,7 +230,7 @@ function NewDeliveryDialog({ onDone }) {
             <div className="rounded-lg bg-accent/40 p-3 text-sm" data-testid="delivery-alloc-preview">
               <p className="mb-1 font-semibold">{isMixed ? L('स्रोत बैग के अनुसार', 'By source bag') : L('लेबर', 'Labour')} · {L('दर', 'rate')} {fmtRs(rate)}/kg</p>
               {allocations.map((a) => (
-                <div key={a.bag_id} className="flex items-center justify-between py-0.5 font-num">
+                <div key={a.bag_id} className="flex items-center justify-between py-0.5 font-num" data-testid={`delivery-alloc-${a.bag_no}`}>
                   <span>{a.bag_no} · {fmtG(a.gross)}{a.stone_w > 0 ? ` (${L('नग', 'st')} ${fmtG(a.stone_w)})` : ''} · {a.items} {L('पीस', 'pc')}</span><span className="font-semibold">{fmtRs(a.labour)}</span>
                 </div>
               ))}

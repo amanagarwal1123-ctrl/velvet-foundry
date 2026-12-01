@@ -274,10 +274,12 @@ function DeliverDialog({ bag, onDone }) {
   const [lines, setLines] = useState({});
   const [showroom, setShowroom] = useState('');
   const [busy, setBusy] = useState(false);
+  const [token, setToken] = useState('');
 
   useEffect(() => {
     if (!open) return;
     setSelected([]); setLines({}); setShowroom('');
+    setToken((typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now() + Math.random()));
     api.get('/deliveries/eligible', { params: { workspace, metal, bag_id: bag.id } }).then((r) => setEligible(r.data || [])).catch((e) => toast.error(apiError(e)));
   }, [open, workspace, metal, bag.id]);
 
@@ -294,7 +296,7 @@ function DeliverDialog({ bag, onDone }) {
   const save = async () => {
     setBusy(true);
     try {
-      const payload = { lines: selected.map((id) => ({ packet_id: id, gross_weight_g: Number(lines[id]?.gross || 0), items_count: Number(lines[id]?.items || 0) })), showroom };
+      const payload = { lines: selected.map((id) => ({ packet_id: id, gross_weight_g: Number(lines[id]?.gross || 0), items_count: Number(lines[id]?.items || 0) })), showroom, client_token: token };
       await api.post('/deliveries', payload, { params: { workspace, metal } });
       toast.success(L('भेजा गया (रास्ते में)', 'Dispatched (in transit)'));
       setOpen(false); onDone();

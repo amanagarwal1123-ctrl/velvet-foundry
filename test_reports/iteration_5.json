@@ -1,0 +1,23 @@
+{
+  "summary": "Verified FIX1 (per-origin metal/stones/pieces through separate dispatch and merge->QC->dispatch), FIX2 (recovery scoped to selected bags) and FIX3 (idempotent/resumable bag-create, split, merge, dispatch, approval incl. simulated interruptions via direct DB manipulation of TEST_ records) plus regressions. 97/97 API checks passed; UI flows (Deliveries dialog per-origin lines, Recovery bag picker, receive, Bag detail costing) passed in DEMO workspace. No demo reset run; all data TEST_-prefixed.",
+  "backend_issues": {"critical_bugs": [], "flaky_endpoints": []},
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": [{"flow": "BagDetail", "issue": "Empty photo placeholder is very tall (pushes Metal Accounting far below the fold); minor, pre-existing", "affected_selectors": ["BagDetail photo placeholder"]}]},
+  "passed_tests": [
+    "FIX1a: separate stone-set (24g/16.80/1) + plain (20g/14.00/1) dispatched together, total 44g/30.80, items 2; after receive both bag costings persist (24/16.8, 20/14), bags delivered",
+    "FIX1b: merge before QC -> MIX packet composition keeps stone origin 20g/2 stones/4g/1pc and plain origin 20g/0/0/1pc; dispatch before QC 400; after QC dispatch gives 24g/16.80 + 20g/14.00, total 44g/30.80, stone alloc 4g (not 2/2), needs_review false; explicit per-origin lines honoured; per-origin stones preserved through move and split of merged packet",
+    "FIX1c: delivery allocations and bag costing persist per-origin after acknowledge; piece counts reconcile (1+1=2)",
+    "FIX2: recovery 0.5g with bag_ids=[2 bags] => 0.255/0.245, control bag (8.000g) untouched, unallocated 0, remaining 0.765/0.735; bag_ids with no outstanding => 400; UI picker: defaults all checked, unchecking control bag, live preview +0.255/+0.245, save posts and history row shows only the 2 bags, Confirm disabled with none picked",
+    "FIX3-bag: same client_token twice => one bag + one packet bag_no-P1; deleted initial packet then retry self-heals; 6 parallel same token => one bag/one packet; unique indexes exist on packets(workspace,packet_no), deliveries.client_token, bags.client_token",
+    "FIX3-split: 6 parallel identical splits => all 200 (one already_done false, rest true), exactly 3 children, parent retired once, production weight 100, loss 0, per-origin composition on children, repeat split returns already_done true w/o duplicates; interrupted split (children written, parent still active) resumes cleanly",
+    "FIX3-dispatch: 6 parallel no-token => one 200, one shipment, in_transit once, gross not multiplied; same client_token twice => same delivery; interrupted claim (in_transit with dispatch_token, no delivery) resolved by retry with same token; different token cannot steal; 6 parallel same token => one delivery",
+    "FIX3-approval: pending_approval leaves packet unchanged; approve posts once; second approve already_applied true with no double application; resume of posted-but-not-applied movement completes once; stale reading 409; 6 parallel approvals applied exactly once",
+    "Regression: explicit approval (plain confirm => requires_explicit_approval; approve_adjustment posts), 0.500 and 0.510 both require approval and only 0.510 exceeds_limit, manager 403 / admin 200 on adjustment limit, gain/loss figures (loss 1.020, gain 0.020), QC-eligible filter, two dispatches from one bag acknowledged out of order with bag staying open, labour rate retained at posting (73.44 after rate change to 1300)",
+    "UI: Deliveries dialog shows per-origin gross/items defaults (24/1, 20/1), live preview 44 g / 30.8, dispatch => in transit, Acknowledge receipt => received; merged MIX packet dialog shows per-origin lines; Bag detail shows Finished Gross 24 g / 20 g, labour 16.8 / 14; no page errors"
+  ],
+  "test_report_links": ["/app/tests/backend_test_iter5.py"],
+  "success_percentage": "backend 100% (97/97), frontend 100%",
+  "updated_files": ["/app/tests/backend_test_iter5.py"],
+  "action_item_for_main_agent": "",
+  "should_call_test_agent_after_fix": "false",
+  "should_main_agent_test_itself": "true"
+}

@@ -107,11 +107,17 @@ async def compute_bag_accounting(bag: dict) -> dict:
     }
 
 
-async def eligible_bags_for_recovery(workspace: str, metal: str, purity: str | None = None) -> list[dict]:
-    """Bags with outstanding (not-yet-recovered) loss, for proportional allocation."""
+async def eligible_bags_for_recovery(workspace: str, metal: str, purity: str | None = None, bag_ids: list[str] | None = None) -> list[dict]:
+    """Bags with outstanding (not-yet-recovered) loss, for proportional allocation.
+
+    When ``bag_ids`` is supplied, only those bags (the identified collection's
+    contributing bags) are considered.
+    """
     query = {"workspace": workspace, "metal": metal}
     if purity:
         query["purity"] = purity
+    if bag_ids:
+        query["id"] = {"$in": list(bag_ids)}
     result = []
     cursor = db.bags.find(query, {"_id": 0})
     async for bag in cursor:
