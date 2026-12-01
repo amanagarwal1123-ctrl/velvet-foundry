@@ -157,7 +157,7 @@ export default function Dashboard() {
                             <SelectTrigger data-testid="code-staff-select"><SelectValue /></SelectTrigger>
                             <SelectContent>
                               <SelectItem value="new">{L('नया व्यक्ति', 'New person')}</SelectItem>
-                              {staff.map((s) => <SelectItem key={s.id} value={s.id}>{s.name} · <span className="capitalize">{s.role}</span></SelectItem>)}
+                              {staff.map((s) => <SelectItem key={s.id} value={s.id}>{s.name} · <span className="capitalize">{s.role}</span>{s.created_at ? ` · ${L('जुड़े', 'joined')} ${new Date(s.created_at).toLocaleDateString()}` : ''} · #{String(s.id).slice(0, 4)}</SelectItem>)}
                             </SelectContent>
                           </Select>
                           <p className="text-xs text-muted-foreground">{L('एक ही नाम के दो लोग अलग रिकॉर्ड रखें — नया व्यक्ति चुनें।', 'Two people with the same name stay separate — pick New person.')}</p>

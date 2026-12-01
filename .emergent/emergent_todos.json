@@ -1,26 +1,30 @@
 [
   {
-    "content": "Fix 1: Rebrand to 'Yash Factory App'",
+    "content": "Fix 1: Mixed delivery per-origin actual metal/stones/gross/items (verified)",
     "status": "completed"
   },
   {
-    "content": "Backend: all 9 fixes (adjustments+approval, split, QC/delivery, mixed+historical costing, factory expenses, metal payments, stable staff/atomic OTP, idempotency) — smoke-tested via curl",
+    "content": "Fix 2: Dispatch=in-transit vs showroom receipt=received; reconcile (verified)",
     "status": "completed"
   },
   {
-    "content": "UI: Dark velvet jewel-tone theme (no white), default dark",
+    "content": "Fix 3: Explicit approval; Admin-only limit; revalidate at approval; signed loss/gain (verified)",
     "status": "completed"
   },
   {
-    "content": "UI: Language toggle switches ALL text (L() + lang-aware components + converted inline strings across all pages)",
+    "content": "Fix 4: New-Bag draft isolated per operator+metal+workspace (write-through; verified no cross-metal contamination)",
     "status": "completed"
   },
   {
-    "content": "Frontend: Move / Split / QC / Delivery / Payments / Codes / BagNew-draft / Dashboard-approvals / Costing-factory-expenses",
+    "content": "Fix 5: Staff distinguisher; historical-cost unresolved; atomic one-time posting for split/dispatch/approve + client_token unique index (verified)",
     "status": "completed"
   },
   {
-    "content": "Comprehensive testing with testing_agent (backend + frontend); fix reported bugs",
-    "status": "in_progress"
+    "content": "Recovery basis includes approved receiving shortage (verified 51/49)",
+    "status": "completed"
+  },
+  {
+    "content": "Comprehensive re-verification with testing_agent (100% pass)",
+    "status": "completed"
   }
 ]

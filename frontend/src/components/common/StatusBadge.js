@@ -14,6 +14,8 @@ const MAP = {
   mixed: { hi: 'मिक्स', en: 'Mixed', cls: 'bg-[hsl(var(--jewel-magenta))] text-white' },
   pending_approval: { hi: 'मंज़ूरी बाकी', en: 'Approval pending', cls: 'bg-[hsl(var(--warning))] text-black' },
   rejected: { hi: 'अस्वीकृत', en: 'Rejected', cls: 'bg-[hsl(var(--jewel-ruby))] text-white' },
+  in_transit: { hi: 'रास्ते में', en: 'In transit', cls: 'bg-[hsl(var(--jewel-sapphire))] text-white' },
+  received: { hi: 'प्राप्त', en: 'Received', cls: 'bg-[hsl(var(--success))] text-white' },
 };
 
 export const StatusBadge = ({ status, testId }) => {

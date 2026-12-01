@@ -1,0 +1,56 @@
+{
+  "summary": "Round-3 verification of 6 fixes + recovery. Backend: 105/109 API checks pass (/app/backend_test_r3.py) on the public URL. FIX1, FIX2, FIX3, FIX5a, FIX5b, recovery (0.255/0.245; 0.765/0.735) and regressions all pass. FAILS: (a) FIX4 New-Bag draft is still cross-contaminated across metals (UI-verified); (b) FIX5c one-time posting is NOT guaranteed under concurrent requests: parallel split and parallel dispatch of the same packet both post multiple times (sequential retries correctly 400). Concurrent bag creation with same client_token, concurrent code redemption, and concurrent movement approval each posted exactly once in my runs. UI verified: Deliveries in-transit/received sections + Acknowledge receipt button, Give-code staff dropdown distinguisher (joined date + #id), move dialog explicit 'Approve & post' prompt. NOTE: I did NOT call POST /api/demo/reset (test-data rules forbid reset); used isolated TEST_ bags with unique purities and restored labour rates/adjustment limit afterwards. TEST_ bags/deliveries/staff remain in demo (no delete API).",
+  "backend_issues": {
+    "critical_bugs": [
+      {
+        "endpoint": "POST /api/packets/{id}/split",
+        "issue": "Check-then-act race: 6 parallel splits of the same active packet returned [400,200,200,400,400,400] -> two splits posted; bag shows metal_in_production 40g for a 20g issue, metal_loss_g -20 (inflated stock). Parent status is only set to 'split' after children inserted, with no atomic claim.",
+        "impact": "Double-click / interrupted-retry can duplicate stock. Contradicts 'split posts exactly once'.",
+        "fix_priority": "HIGH"
+      },
+      {
+        "endpoint": "POST /api/deliveries",
+        "issue": "Same race: 6 parallel dispatches of one QC-passed packet returned [200,400,200,400,200,400] -> 3 delivery documents for one packet; costing gross_finished_g tripled (30g for a 10g packet) and labour tripled.",
+        "impact": "Duplicate deliveries and double-counted labour/costing on double-submit.",
+        "fix_priority": "HIGH"
+      }
+    ],
+    "flaky_endpoints": [
+      {
+        "endpoint": "POST /api/bags (client_token)",
+        "failure_rate": "0% observed in 80 parallel requests",
+        "symptoms": "Same find_one-then-insert pattern and no unique index on client_token, so duplicates are theoretically possible; also POST /movements/{id}/approve uses find_one(status=pending) then update without an atomic status transition",
+        "workaround": "Use find_one_and_update/atomic claims (e.g. packets.find_one_and_update({id, status:'active'},{$set:{status:'split'}}) before inserting children; same for dispatch -> 'in_transit' claim; movements find_one_and_update pending->posted) and add a unique sparse index on bags.client_token"
+      }
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {
+        "component": "BagNew draft (FIX 4)",
+        "issue": "Metal-switch draft contamination. Silver: entered design 'TEST_SilverDraft'/77g. Switching to Gold first shows blank, BUT the persist effect then writes the Silver form values under the gold key (localStorage showed ...:demo:gold -> design 'TEST_SilverDraft'). Switching Silver->Gold again then shows the Silver values (design, purity placeholder, 77) in Gold with 'draft restored' banner. Cause: effect #1 sets loadedKeyRef.current = draftKey before effect #2 runs in the same commit, so effect #2 sees the matching key but the stale previous-metal form state and saves it under the new key.",
+        "selector": "[data-testid=bag-design], [data-testid=bag-metal], localStorage fa_bag_draft:<user>:demo:gold",
+        "fix_priority": "HIGH"
+      }
+    ],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "passed_tests": [
+    "FIX1: gold 20g+20g, 4g stones, rate 700 -> stone bag 24g/₹16.80, plain 20g/₹14.00, totals 44g/₹30.80, is_mixed, metal 20 each, stones only on stone bag; lines mode (gross 9.5, items 3 -> ₹6.65)",
+    "FIX2: dispatch -> delivery & packet in_transit, bag stays open, in_transit/received/delivered metal reconcile, POST /deliveries/{id}/receive (idempotent, 404 unknown), bag delivered only after all received; two separate dispatches from same bag; QC-passed packet dispatched while sibling in rework; failed-QC packet rejected",
+    "FIX3: requires_explicit_approval gate with no stock/movement change; approve_adjustment posts; loss 1.020; gain -0.020 net; limit 0.500 within / 0.510 exceeds; manager 403 on adjustment_limit_g but 200 on labour_rates; assistant & accountant adjustments pending even with approve flag; manager approve ok, re-approve 404; stale approve 409 w/o overwriting stock",
+    "FIX5a: /codes/staff returns id,name,role,created_at; same-name staff distinct; reissue keeps identity; redeemed code 401; concurrent redemption exactly one 200; UI dropdown shows 'name · role · joined date · #id'",
+    "FIX5b: per_bag exposes needs_review/unresolved_gross_g; rate edit keeps posted delivery & bag labour; new delivery uses new rate; voided expense excluded",
+    "FIX5c (sequential): same client_token returns same bag + 1 packet; split retry 400; redispatch of in_transit packet 400",
+    "Recovery: 1.020/0.980 outstanding, recover 0.5 -> 0.255/0.245, remaining 0.765/0.735",
+    "Regression: silver split with stones+pieces keeps remainder; metal-scoped karigars & payments (120 = 100 + 10x2, no cross-metal leakage); unallocated/voided expenses; unauth 401; branding 'Yash Factory App' on tab/header; EN/HI toggle works",
+    "UI: Deliveries In-transit/Received sections, Acknowledge receipt button moves card to Received; move dialog shows 'Approve receiving adjustment' prompt + 'Approve & post' which posts"
+  ],
+  "test_report_links": ["/app/backend_test_r3.py"],
+  "success_percentage": "backend 96% (105/109, 4 failing checks all from 2 race conditions); frontend ~90% (FIX4 fails)",
+  "updated_files": ["/app/backend_test_r3.py"],
+  "action_item_for_main_agent": "1) FIX 4 (BagNew.js): make the persist effect not write until the load for the NEW key has rendered (e.g. store loaded key in state set alongside form, or skip persisting when form was loaded for a different key; or save drafts in the onChange handler rather than a effect) and re-test Silver->Gold->Silver->Gold. 2) FIX 5c: make split, deliveries and movement-approval atomic (find_one_and_update claim of status active->split / active->in_transit / pending->posted BEFORE writing children/delivery/posting; add unique sparse index on bags.client_token). Currently parallel requests post multiple times. Also optionally: note the TEST_ duplicate deliveries (G-0007 x3, G-0005) in the demo workspace created by the race can be cleaned by a demo reset (I did not run it).",
+  "should_call_test_agent_after_fix": "true",
+  "should_main_agent_test_itself": "false"
+}

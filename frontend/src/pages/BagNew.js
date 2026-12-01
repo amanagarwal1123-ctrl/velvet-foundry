@@ -29,38 +29,48 @@ export default function BagNew() {
   const [newKarigar, setNewKarigar] = useState('');
   const [busy, setBusy] = useState(false);
   const [restored, setRestored] = useState(false);
-  const hydrated = useRef(false);
+  const loadedKeyRef = useRef(null);
+  const formRef = useRef(form); formRef.current = form;
+  const photosRef = useRef(photos); photosRef.current = photos;
+  const tokenRef = useRef(token); tokenRef.current = token;
 
-  // Restore any draft left behind (e.g. after a session timeout redirect).
+  // Load (or reset) the draft whenever the operator+metal+workspace key changes.
+  // Switching metal must show that metal's own saved draft, or a blank form —
+  // never carry one metal's values into another.
   useEffect(() => {
+    let next = { form: emptyForm, photos: [], token: uuid() };
+    let wasRestored = false;
     try {
       const raw = localStorage.getItem(draftKey);
       if (raw) {
         const d = JSON.parse(raw);
         if (d.form && (d.form.design_name || d.form.issued_metal_g || (d.photos || []).length)) {
-          setForm({ ...emptyForm, ...d.form });
-          setPhotos(d.photos || []);
-          setToken(d.token || uuid());
-          setRestored(true);
-        } else { setToken(uuid()); }
-      } else { setToken(uuid()); }
-    } catch { setToken(uuid()); }
-    hydrated.current = true;
+          next = { form: { ...emptyForm, ...d.form }, photos: d.photos || [], token: d.token || uuid() };
+          wasRestored = true;
+        }
+      }
+    } catch { /* ignore */ }
+    setForm(next.form);
+    setPhotos(next.photos);
+    setToken(next.token);
+    setRestored(wasRestored);
+    loadedKeyRef.current = draftKey;
   }, [draftKey]);
 
-  // Persist the draft as the user types so nothing is lost if the session ends.
-  useEffect(() => {
-    if (!hydrated.current) return;
-    const hasContent = form.design_name || form.issued_metal_g || photos.length;
-    if (hasContent) localStorage.setItem(draftKey, JSON.stringify({ form, photos, token }));
-  }, [form, photos, token, draftKey]);
+  // Write-through save: only USER edits persist the draft (never the load/reset above),
+  // so a metal switch can never write one metal's values under another metal's key.
+  const saveDraft = (f, ph, tk) => {
+    const hasContent = f.design_name || f.issued_metal_g || (ph && ph.length);
+    if (hasContent) localStorage.setItem(draftKey, JSON.stringify({ form: f, photos: ph, token: tk }));
+  };
 
   const loadKarigars = useCallback(async () => {
     try { const { data } = await api.get('/karigars', { params: { workspace, metal } }); setKarigars(data || []); } catch { /* */ }
   }, [workspace, metal]);
   useEffect(() => { loadKarigars(); }, [loadKarigars]);
 
-  const set = (k, v) => setForm((p) => ({ ...p, [k]: v }));
+  const set = (k, v) => { const nf = { ...formRef.current, [k]: v }; setForm(nf); saveDraft(nf, photosRef.current, tokenRef.current); };
+  const onPhotos = (ph) => { setPhotos(ph); saveDraft(formRef.current, ph, tokenRef.current); };
 
   const clearDraft = () => { localStorage.removeItem(draftKey); setForm(emptyForm); setPhotos([]); setToken(uuid()); setRestored(false); };
 
@@ -114,7 +124,7 @@ export default function BagNew() {
       <form onSubmit={submit} className="space-y-6">
         <Card className="p-5">
           <p className="mb-3 font-semibold">{L('डिज़ाइन फोटो', 'Design Photos')}</p>
-          <PhotoUploader value={photos} onChange={setPhotos} testId="bag-photos" />
+          <PhotoUploader value={photos} onChange={onPhotos} testId="bag-photos" />
         </Card>
 
         <Card className="grid gap-5 p-5 sm:grid-cols-2">

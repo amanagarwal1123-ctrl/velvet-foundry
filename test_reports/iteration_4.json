@@ -1,0 +1,24 @@
+{
+  "summary": "Re-verification of iteration_3 failures. FIX 4 (BagNew per-metal draft isolation), FIX 5c-split and FIX 5c-dispatch parallel atomicity all PASS. Re-confirmed FIX 1/2/3/5a, recovery, idempotency and regressions via 59 API checks (0 fail) plus UI playwright runs as admin and as a staff (manager) operator.",
+  "backend_issues": {"critical_bugs": [], "flaky_endpoints": []},
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "passed_tests": [
+    "UI: Silver draft -> switch to Gold: blank form, no gold localStorage key containing silver values (3 Silver<->Gold cycles)",
+    "UI: Gold draft kept separate; Silver draft intact; drafts survive reload and sign-out/sign-in as same staff operator (same user id via staff_id code)",
+    "UI: submit (double-click) creates exactly one bag, draft cleared; Hindi/English toggle; branding 'Yash Factory App'; all main pages load without page errors",
+    "API: 6 parallel splits -> exactly one 200, others 400; bag metal_in_production=100, loss=0; sequential retry 400; oversplit 400 reverts parent to active",
+    "API: 6 parallel dispatches -> one 200, rest 400, exactly one delivery, gross 80 / labour 56 not multiplied; redispatch 400; receive -> bag delivered, accounting reconciles",
+    "API: mixed per-origin gold: 24g/16.80, 20g/14.00, total 44g/30.80, is_mixed; bag open in transit then delivered after receive",
+    "API: explicit approval flow, assistant pending, manager approve, re-approve 404/409, stale approve 409, 5 parallel approvals -> one 200, manager 403 on adjustment_limit / 200 on rates, loss 1.020, gain -0.020",
+    "API: /codes/staff returns created_at; code single-use incl. 5 parallel redeems -> one 200",
+    "API: recovery 0.5 on 1.020/0.980 -> 0.255/0.245, remaining 0.765/0.735",
+    "API: bag create idempotency incl. 6 parallel same token -> one bag",
+    "API: metal-scoped payments no leak, cross-metal karigar 400, unallocated expense counted once and excluded when voided, silver split remainder keeps stones"
+  ],
+  "test_report_links": ["/app/tests/backend_test_iter4.py"],
+  "success_percentage": "backend 100% (59/59), frontend 100%",
+  "updated_files": ["/app/tests/backend_test_iter4.py"],
+  "action_item_for_main_agent": "",
+  "should_call_test_agent_after_fix": "false",
+  "should_main_agent_test_itself": "true"
+}

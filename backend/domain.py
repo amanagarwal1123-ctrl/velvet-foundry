@@ -9,7 +9,7 @@ async def _packet_attributed(workspace: str, metal: str, bag_id: str) -> float:
         {
             "workspace": workspace,
             "metal": metal,
-            "status": {"$in": ["active", "delivered"]},
+            "status": {"$in": ["active", "in_transit", "delivered"]},
             "composition.bag_id": bag_id,
         },
         {"_id": 0, "composition": 1},
@@ -69,16 +69,22 @@ async def compute_bag_accounting(bag: dict) -> dict:
     loss_gross = round(issued - attributed - scrap, 4)
     outstanding_loss = round(max(loss_gross - recovered, 0.0), 4)
 
-    # Delivered metal for this bag
-    delivered = 0.0
+    # Metal that has left production, split into in-transit (dispatched, not yet
+    # acknowledged by the showroom) and received (acknowledged).
+    in_transit = 0.0
+    received = 0.0
     cursor = db.packets.find(
-        {"workspace": workspace, "metal": metal, "status": "delivered", "composition.bag_id": bag_id},
-        {"_id": 0, "composition": 1},
+        {"workspace": workspace, "metal": metal, "status": {"$in": ["in_transit", "delivered"]}, "composition.bag_id": bag_id},
+        {"_id": 0, "composition": 1, "status": 1},
     )
     async for p in cursor:
         for c in p.get("composition", []):
             if c.get("bag_id") == bag_id:
-                delivered += float(c.get("metal_g", 0) or 0)
+                if p.get("status") == "in_transit":
+                    in_transit += float(c.get("metal_g", 0) or 0)
+                else:
+                    received += float(c.get("metal_g", 0) or 0)
+    delivered = round(in_transit + received, 4)
 
     stones = await _stone_current(workspace, bag_id)
     issued_stone_count = float(bag.get("issued_stones_count", 0) or 0)
@@ -88,6 +94,8 @@ async def compute_bag_accounting(bag: dict) -> dict:
         "issued_metal_g": round(issued, 4),
         "metal_in_production_g": round(attributed - delivered, 4),
         "delivered_metal_g": round(delivered, 4),
+        "in_transit_metal_g": round(in_transit, 4),
+        "received_metal_g": round(received, 4),
         "scrap_returned_g": round(scrap, 4),
         "metal_loss_g": loss_gross,
         "recovered_allocated_g": round(recovered, 4),
@@ -161,6 +169,7 @@ async def compute_bag_costing(bag: dict, labour_rate_per_kg: float) -> dict:
     gross_finished_g = 0.0
     items = 0
     labour_amount = 0.0
+    unresolved_gross_g = 0.0
     needs_review = False
 
     cursor = db.deliveries.find(
@@ -176,14 +185,16 @@ async def compute_bag_costing(bag: dict, labour_rate_per_kg: float) -> dict:
                     items += int(a.get("items_count", 0) or 0)
                     labour_amount += float(a.get("labour_amount", 0) or 0)
         elif d.get("bag_id") == bag_id:
-            # Legacy single-bag delivery — use its posted labour amount.
             g = float(d.get("gross_weight_g", 0) or 0)
             gross_finished_g += g
             items += int(d.get("items_count", 0) or 0)
             if d.get("labour_amount") is not None:
+                # Reliable posted amount — reuse it as historical truth.
                 labour_amount += float(d.get("labour_amount", 0) or 0)
             else:
-                labour_amount += (g / 1000.0) * float(labour_rate_per_kg or 0)
+                # Older delivery without a stored amount: surface as UNRESOLVED.
+                # Never fabricate posted history from the current rate.
+                unresolved_gross_g += g
                 needs_review = True
 
     labour_amount = round(labour_amount, 2)
@@ -208,5 +219,6 @@ async def compute_bag_costing(bag: dict, labour_rate_per_kg: float) -> dict:
         "total_cost": total_cost,
         "items_delivered": items,
         "cost_per_item": per_item,
+        "unresolved_gross_g": round(unresolved_gross_g, 4),
         "needs_review": needs_review,
     }

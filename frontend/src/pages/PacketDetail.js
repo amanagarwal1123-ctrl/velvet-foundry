@@ -204,20 +204,25 @@ function MoveDialog({ pkt, steps, karigars, limit, canApprove, onDone }) {
   const procLoss = useMemo(() => Math.round((Number(receipt || 0) - Number(output || 0)) * 10000) / 10000, [receipt, output]);
   const exceeds = Math.abs(openingDiff) > limit + 1e-9;
   const hasAdj = Math.abs(openingDiff) > 1e-9;
+  const [approvalPrompt, setApprovalPrompt] = useState(null);
 
-  const save = async () => {
+  const doMove = async (approve) => {
     if (!toStep) { toast.error(L('चरण चुनें', 'Select a step')); return; }
     if (Number(output) > Number(receipt) + 1e-9) { toast.error(L('निकला वज़न प्राप्त वज़न से ज़्यादा नहीं हो सकता', 'Output cannot exceed receipt')); return; }
     setBusy(true);
     try {
-      const { data } = await api.post(`/packets/${pkt.id}/move`, { to_step_id: toStep, receipt_weight_g: Number(receipt), output_weight_g: Number(output), karigar_id: karigar || null, note });
+      const { data } = await api.post(`/packets/${pkt.id}/move`, { to_step_id: toStep, receipt_weight_g: Number(receipt), output_weight_g: Number(output), karigar_id: karigar || null, note, approve_adjustment: approve });
+      if (data?.requires_explicit_approval) { setApprovalPrompt(data); setBusy(false); return; }
       if (data?.pending_approval) toast.warning(L('समायोजन मैनेजर की मंज़ूरी के लिए भेजा गया', 'Adjustment sent for manager approval'));
       else toast.success(L('आगे भेजा गया', 'Moved'));
-      setOpen(false); onDone();
+      setOpen(false); setApprovalPrompt(null); onDone();
     } catch (e) { toast.error(apiError(e)); } finally { setBusy(false); }
   };
+  const save = () => doMove(false);
+  const changeReceipt = (v) => { setApprovalPrompt(null); setReceipt(v); };
+  const changeOutput = (v) => { setApprovalPrompt(null); setOutput(v); };
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={(v) => { setOpen(v); if (!v) setApprovalPrompt(null); }}>
       <DialogTrigger asChild><Button className="h-11" data-testid="move-btn"><ArrowRightCircle className="mr-2 h-4 w-4" />{t('move')}</Button></DialogTrigger>
       <DialogContent>
         <DialogHeader><DialogTitle>{t('move')} · {pkt.packet_no}</DialogTitle></DialogHeader>
@@ -227,8 +232,8 @@ function MoveDialog({ pkt, steps, karigars, limit, canApprove, onDone }) {
             <Select value={toStep} onValueChange={setToStep}><SelectTrigger data-testid="move-step"><SelectValue placeholder={L('चरण चुनें', 'Select step')} /></SelectTrigger>
               <SelectContent>{steps.map((s) => <SelectItem key={s.id} value={s.id}>{L(s.name_hi, s.name_en)}</SelectItem>)}</SelectContent></Select></div>
           <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-2"><Label>{L('तराज़ू पर प्राप्त वज़न (g)', 'Receipt weight (g)')}</Label><Input type="number" step="any" value={receipt} onChange={(e) => setReceipt(e.target.value)} className="h-11" data-testid="move-receipt" /></div>
-            <div className="space-y-2"><Label>{L('प्रोसेस के बाद वज़न (g)', 'Output weight (g)')}</Label><Input type="number" step="any" value={output} onChange={(e) => setOutput(e.target.value)} className="h-11" data-testid="move-output" /></div>
+            <div className="space-y-2"><Label>{L('तराज़ू पर प्राप्त वज़न (g)', 'Receipt weight (g)')}</Label><Input type="number" step="any" value={receipt} onChange={(e) => changeReceipt(e.target.value)} className="h-11" data-testid="move-receipt" /></div>
+            <div className="space-y-2"><Label>{L('प्रोसेस के बाद वज़न (g)', 'Output weight (g)')}</Label><Input type="number" step="any" value={output} onChange={(e) => changeOutput(e.target.value)} className="h-11" data-testid="move-output" /></div>
           </div>
           <div className="grid grid-cols-2 gap-3 text-sm">
             <div className={`rounded-lg p-3 ${hasAdj ? (exceeds ? 'bg-destructive/15 text-destructive' : 'bg-[hsl(var(--jewel-magenta))]/15') : 'bg-muted'}`} data-testid="move-opening-diff">
@@ -242,8 +247,23 @@ function MoveDialog({ pkt, steps, karigars, limit, canApprove, onDone }) {
             <Select value={karigar} onValueChange={setKarigar}><SelectTrigger data-testid="move-karigar"><SelectValue placeholder={L('चुनें', 'Select')} /></SelectTrigger>
               <SelectContent>{karigars.map((k) => <SelectItem key={k.id} value={k.id}>{k.name}</SelectItem>)}</SelectContent></Select></div>
           <div className="space-y-2"><Label><BilingualLabel k="note" /></Label><Input value={note} onChange={(e) => setNote(e.target.value)} className="h-11" /></div>
+          {approvalPrompt ? (
+            <div className="rounded-lg border border-[hsl(var(--jewel-magenta))]/50 bg-[hsl(var(--jewel-magenta))]/10 p-3 text-sm" data-testid="move-approval-prompt">
+              <p className="font-semibold">{L('रसीद समायोजन की मंज़ूरी', 'Approve receiving adjustment')}</p>
+              <p className="mt-1">{L('ओपनिंग अंतर', 'Opening difference')} <span className="font-num font-semibold">{signed(approvalPrompt.opening_difference_g)}</span>. {L('पोस्ट करने के लिए आपकी स्पष्ट मंज़ूरी ज़रूरी है।', 'Your explicit approval is required to post it.')}</p>
+            </div>
+          ) : null}
         </div>
-        <DialogFooter><Button onClick={save} disabled={busy} data-testid="move-save">{busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}{t('confirm')}</Button></DialogFooter>
+        <DialogFooter>
+          {approvalPrompt ? (
+            <>
+              <Button variant="outline" onClick={() => setApprovalPrompt(null)} className="h-11">{t('cancel')}</Button>
+              <Button onClick={() => doMove(true)} disabled={busy} className="h-11 bg-[hsl(var(--success))] text-white hover:opacity-90" data-testid="move-approve-post">{busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Check className="mr-2 h-4 w-4" />}{L('मंज़ूर कर पोस्ट करें', 'Approve & post')}</Button>
+            </>
+          ) : (
+            <Button onClick={save} disabled={busy} data-testid="move-save">{busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}{t('confirm')}</Button>
+          )}
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );

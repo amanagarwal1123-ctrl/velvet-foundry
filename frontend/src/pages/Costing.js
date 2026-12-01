@@ -82,7 +82,7 @@ export default function Costing() {
               <TableBody>
                 {summary.per_bag.map((r) => (
                   <TableRow key={r.bag_id}>
-                    <TableCell className="font-medium">{r.bag_no}{r.needs_review ? <span className="ml-1 text-xs text-[hsl(var(--warning))]">{L('(जाँचें)', '(review)')}</span> : null}</TableCell>
+                    <TableCell className="font-medium">{r.bag_no}{r.needs_review ? <span className="ml-1 text-xs text-[hsl(var(--warning))]" title={L('पुरानी डिलीवरी बिना दर्ज राशि', 'Older delivery without a posted amount')}>{L('(अनसुलझा', '(unresolved')}{r.unresolved_gross_g > 0 ? ` ${fmtG(r.unresolved_gross_g)}g` : ''})</span> : null}</TableCell>
                     <TableCell>{r.design_name}</TableCell>
                     <TableCell className="font-num text-right">{fmtG(r.gross_finished_g)}</TableCell>
                     <TableCell className="font-num text-right">{fmtRs(r.labour_amount)}</TableCell>

@@ -6,7 +6,8 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
-from pymongo import ASCENDING, IndexModel
+from pymongo import ASCENDING, IndexModel, ReturnDocument
+from pymongo.errors import DuplicateKeyError
 from starlette.middleware.cors import CORSMiddleware
 
 import auth
@@ -51,6 +52,7 @@ INDEXES: dict[str, list[IndexModel]] = {
     "bags": [
         IndexModel([("id", ASCENDING)], name="id", unique=True),
         IndexModel([("workspace", ASCENDING), ("metal", ASCENDING), ("status", ASCENDING)], name="ws_metal_status"),
+        IndexModel([("client_token", ASCENDING)], name="client_token", unique=True, partialFilterExpression={"client_token": {"$type": "string"}}),
     ],
     "packets": [
         IndexModel([("id", ASCENDING)], name="id", unique=True),
@@ -287,6 +289,9 @@ async def update_settings(body: SettingsIn, workspace: str = Query(REAL), user: 
     if body.expense_categories is not None:
         update["expense_categories"] = body.expense_categories
     if body.adjustment_limit_g is not None:
+        # Only an Admin may change the red-highlight / approval threshold.
+        if user["role"] != ROLE_ADMIN:
+            raise HTTPException(status_code=403, detail="Only an Admin can change the adjustment limit")
         update["adjustment_limit_g"] = max(float(body.adjustment_limit_g), 0.0)
     await db.settings.update_one({"workspace": workspace}, {"$set": update}, upsert=True)
     return clean(await db.settings.find_one({"workspace": workspace}))
@@ -389,12 +394,20 @@ async def create_bag(body: BagIn, workspace: str = Query(REAL), user: dict = Dep
         "issue_date": body.issue_date or now_iso(),
         "status": "open",
         "notes": body.notes or "",
-        "client_token": body.client_token,
         "created_by": user["id"],
         "created_at": now_iso(),
         "history": [history_entry(user, "created", f"Bag {bag_no} opened with {body.issued_metal_g} g")],
     }
-    await db.bags.insert_one(dict(bag))
+    if body.client_token:
+        bag["client_token"] = body.client_token
+    try:
+        await db.bags.insert_one(dict(bag))
+    except DuplicateKeyError:
+        # A concurrent retry with the same client_token already created the bag.
+        existing = await db.bags.find_one({"client_token": body.client_token}, {"_id": 0})
+        if existing:
+            return existing
+        raise
 
     first_step = await db.steps.find_one({"workspace": workspace, "active": True}, {"_id": 0}, sort=[("order", 1)])
     packet = {
@@ -576,6 +589,7 @@ class MoveIn(BaseModel):
     output_weight_g: float   # weight after the process
     karigar_id: Optional[str] = None
     note: str = ""
+    approve_adjustment: bool = False  # explicit manager/admin approval of a receiving adjustment
 
 
 def _apply_move_posting(packet_id: str, pkt: dict, mv: dict, user: dict):
@@ -613,6 +627,21 @@ async def move_packet(packet_id: str, body: MoveIn, user: dict = Depends(get_cur
     requires_approval = abs(opening_difference) > 1e-9
     exceeds_limit = abs(opening_difference) > limit + 1e-9
     can_approve = user["role"] in (ROLE_ADMIN, ROLE_MANAGER)
+
+    # Every non-zero receiving adjustment needs EXPLICIT approval before it posts.
+    # A manager/admin must positively confirm the approval; a plain Confirm is not enough.
+    if requires_approval and can_approve and not body.approve_adjustment:
+        return {
+            "requires_explicit_approval": True,
+            "previous_weight_g": previous,
+            "receipt_weight_g": receipt,
+            "output_weight_g": output,
+            "opening_difference_g": opening_difference,
+            "process_loss_g": process_loss,
+            "exceeds_limit": exceeds_limit,
+            "limit_g": limit,
+            "message": "This receiving adjustment needs your explicit approval before it posts.",
+        }
 
     step = await db.steps.find_one({"id": body.to_step_id}, {"_id": 0})
     step_name = step["name_en"] if step else "step"
@@ -685,10 +714,18 @@ async def approve_movement(movement_id: str, user: dict = Depends(require_roles(
     pkt = await db.packets.find_one({"id": mv["packet_id"]}, {"_id": 0})
     if not pkt or pkt["status"] != "active":
         raise HTTPException(status_code=400, detail="Packet is no longer active")
-    await db.movements.update_one(
-        {"id": movement_id},
+    # Revalidate that the packet still matches the balance/state used to calculate
+    # the adjustment. If it changed, the stale reading must be re-entered.
+    if abs(float(pkt["metal_weight_g"]) - float(mv["previous_weight_g"])) > 1e-6 or pkt.get("current_step_id") != mv.get("from_step_id"):
+        raise HTTPException(status_code=409, detail="Packet changed since this reading was taken — reject and re-enter the adjustment")
+    # Atomically CLAIM the movement (pending -> posted) so two approvals can't both post.
+    claimed = await db.movements.find_one_and_update(
+        {"id": movement_id, "status": "pending_approval"},
         {"$set": {"status": "posted", "approved": True, "approved_by": user["id"], "approved_by_name": user["name"], "approved_at": now_iso()}},
+        return_document=ReturnDocument.BEFORE,
     )
+    if not claimed:
+        raise HTTPException(status_code=404, detail="Pending adjustment not found")
     mv["_history_detail"] = f"Adjustment {mv['opening_difference_g']:+} g approved by {user['name']}; process loss {mv['process_loss_g']} g"
     await db.packets.update_one({"id": pkt["id"]}, _apply_move_posting(pkt["id"], pkt, mv, user))
     return {"ok": True}
@@ -763,6 +800,16 @@ async def split_packet(packet_id: str, body: SplitIn, user: dict = Depends(get_c
     if len(children) < 1:
         raise HTTPException(status_code=400, detail="Enter at least one child packet")
 
+    # Atomically CLAIM the parent (active -> split) so a double-submit / interrupted
+    # retry can never post the split twice. Only the winning request proceeds.
+    pkt = await db.packets.find_one_and_update(
+        {"id": packet_id, "status": "active"},
+        {"$set": {"status": "split"}},
+        return_document=ReturnDocument.BEFORE,
+    )
+    if not pkt:
+        raise HTTPException(status_code=409, detail="This packet was already split or is no longer active")
+
     p_m = float(pkt["metal_weight_g"])
     p_sw = float(pkt.get("stone_weight_g", 0) or 0)
     p_sc = float(pkt.get("stone_count", 0) or 0)
@@ -778,6 +825,8 @@ async def split_packet(packet_id: str, body: SplitIn, user: dict = Depends(get_c
     rem_sc = p_sc - s_sc
     rem_p = p_p - s_p
     if rem_m < -1e-6 or rem_sw < -1e-6 or rem_sc < -1e-6 or rem_p < -1e-6:
+        # Release the claim so the operator can re-enter valid quantities.
+        await db.packets.update_one({"id": packet_id}, {"$set": {"status": "active"}})
         raise HTTPException(status_code=400, detail="Children exceed the packet's metal, stones or pieces")
 
     def make_child(label, metal_g, stone_w, stone_c, pieces, suffix):
@@ -821,7 +870,7 @@ async def split_packet(packet_id: str, body: SplitIn, user: dict = Depends(get_c
 
     await db.packets.update_one(
         {"id": packet_id},
-        {"$set": {"status": "split"}, "$push": {"history": history_entry(user, "split", f"Into {len(created)} packets" + (" + remainder" if remainder else ""))}},
+        {"$push": {"history": history_entry(user, "split", f"Into {len(created)} packets" + (" + remainder" if remainder else ""))}},
     )
     return {"parent_id": packet_id, "children": created, "remainder": remainder}
 
@@ -1146,20 +1195,28 @@ async def delete_payment(payment_id: str, user: dict = Depends(get_current_user)
 # ===========================================================================
 # Deliveries (hand finished items to the showroom; closes the bag)
 # ===========================================================================
-class DeliveryIn(BaseModel):
-    packet_ids: List[str] = Field(default_factory=list)
+class DeliveryLine(BaseModel):
+    packet_id: str
+    gross_weight_g: float
     items_count: int = 0
-    gross_weight_g: float = 0  # total finished gross incl. stones
+
+
+class DeliveryIn(BaseModel):
+    lines: List[DeliveryLine] = Field(default_factory=list)  # per-packet actual measurements
+    packet_ids: List[str] = Field(default_factory=list)      # simple mode (defaults used)
+    items_count: int = 0        # legacy single-packet total
+    gross_weight_g: float = 0   # legacy single-packet total
     showroom: str = ""
     note: str = ""
-    bag_id: Optional[str] = None  # optional hint, not required
+    bag_id: Optional[str] = None
 
 
 async def refresh_bag_status(bag_id: str, user: dict) -> None:
-    """A bag stays open while ANY of its goods are still in production/rework."""
+    """A bag stays open while any goods are still in production, rework, or in transit."""
     active = await db.packets.count_documents({"composition.bag_id": bag_id, "status": "active"})
+    in_transit = await db.packets.count_documents({"composition.bag_id": bag_id, "status": "in_transit"})
     delivered = await db.packets.count_documents({"composition.bag_id": bag_id, "status": "delivered"})
-    new_status = "open" if active > 0 or delivered == 0 else "delivered"
+    new_status = "open" if active > 0 or in_transit > 0 or delivered == 0 else "delivered"
     bag = await db.bags.find_one({"id": bag_id}, {"_id": 0, "status": 1})
     if bag and bag.get("status") != new_status:
         await db.bags.update_one(
@@ -1190,54 +1247,107 @@ async def eligible_packets(workspace: str = Query(REAL), metal: str = Query(...)
 async def create_delivery(body: DeliveryIn, workspace: str = Query(REAL), metal: str = Query(...), user: dict = Depends(get_current_user)):
     val_workspace(workspace)
     val_metal(metal)
-    if not body.packet_ids:
+    packet_ids = [l.packet_id for l in body.lines] if body.lines else list(body.packet_ids)
+    if not packet_ids:
         raise HTTPException(status_code=400, detail="Select at least one packet to dispatch")
-    packets = await db.packets.find({"id": {"$in": body.packet_ids}}, {"_id": 0}).to_list(200)
-    if len(packets) != len(body.packet_ids):
-        raise HTTPException(status_code=404, detail="Some packets not found")
-    # Enforce eligibility: only active, QC-passed packets may ship.
-    for p in packets:
-        if p["status"] != "active":
-            raise HTTPException(status_code=400, detail=f"Packet {p['packet_no']} is not active")
-        if p.get("qc_status") != "pass":
-            raise HTTPException(status_code=400, detail=f"Packet {p['packet_no']} has not passed final QC")
+    seen: set = set()
+    packet_ids = [p for p in packet_ids if not (p in seen or seen.add(p))]
 
+    # Atomically CLAIM each packet (active + QC pass -> in_transit) BEFORE building the
+    # delivery, so a double-submit / interrupted retry cannot create duplicate shipments
+    # for the same goods. If any packet can't be claimed, revert the ones already claimed.
+    claimed: list = []
+    try:
+        for pid in packet_ids:
+            doc = await db.packets.find_one_and_update(
+                {"id": pid, "status": "active", "qc_status": "pass"},
+                {"$set": {"status": "in_transit"}},
+                return_document=ReturnDocument.BEFORE,
+            )
+            if not doc:
+                exists = await db.packets.find_one({"id": pid}, {"_id": 0, "packet_no": 1})
+                label = exists["packet_no"] if exists else pid
+                raise HTTPException(status_code=400, detail=f"Packet {label} is not available for dispatch (already dispatched or not QC-passed)")
+            claimed.append(doc)
+    except HTTPException:
+        for d in claimed:
+            await db.packets.update_one({"id": d["id"], "status": "in_transit"}, {"$set": {"status": "active"}})
+        raise
+
+    packets = claimed
+    pkt_map = {p["id"]: p for p in packets}
     rate = await labour_rate_for(workspace, metal)
-    gross_total = float(body.gross_weight_g or 0)
-    items_total = int(body.items_count or 0)
 
-    # Combine the selected packets' composition per source bag.
-    bag_metal: dict[str, float] = {}
+    # Resolve each packet's finished gross + item count (operator's actual measurements,
+    # defaulting to the packet's own metal+stones and piece count).
+    line_map: dict[str, tuple] = {}
+    if body.lines:
+        for l in body.lines:
+            line_map[l.packet_id] = (float(l.gross_weight_g or 0), int(l.items_count or 0))
+    else:
+        for p in packets:
+            line_map[p["id"]] = (round(float(p.get("metal_weight_g", 0) or 0) + float(p.get("stone_weight_g", 0) or 0), 4), int(p.get("pieces", 0) or 0))
+        if len(packets) == 1 and (body.gross_weight_g or body.items_count):
+            only = packets[0]["id"]
+            line_map[only] = (float(body.gross_weight_g or line_map[only][0]), int(body.items_count or line_map[only][1]))
+
+    # Carry each origin's ACTUAL metal, stones, finished gross and items into the lines.
+    bag_acc: dict[str, dict] = {}
+    needs_review = False
+
+    def acc_for(bid):
+        return bag_acc.setdefault(bid, {"metal": 0.0, "stone_w": 0.0, "stone_c": 0.0, "gross": 0.0, "items": 0.0, "packet_ids": []})
+
     for p in packets:
-        for c in p.get("composition", []):
-            bag_metal[c["bag_id"]] = round(bag_metal.get(c["bag_id"], 0) + float(c["metal_g"]), 4)
-    total_metal = sum(bag_metal.values()) or 1.0
+        g, it = line_map[p["id"]]
+        comp = p.get("composition", [])
+        total_metal = sum(float(c.get("metal_g", 0) or 0) for c in comp) or 1.0
+        if len(comp) <= 1:
+            bid = comp[0]["bag_id"] if comp else p.get("bag_id")
+            a = acc_for(bid)
+            a["metal"] += float(comp[0]["metal_g"]) if comp else 0.0
+            a["stone_w"] += float(p.get("stone_weight_g", 0) or 0)
+            a["stone_c"] += float(p.get("stone_count", 0) or 0)
+            a["gross"] += g
+            a["items"] += it
+            a["packet_ids"].append(p["id"])
+        else:
+            # Mixed packet spanning bags: split by metal share and flag for review.
+            needs_review = True
+            for c in comp:
+                share = float(c.get("metal_g", 0) or 0) / total_metal
+                a = acc_for(c["bag_id"])
+                a["metal"] += float(c.get("metal_g", 0) or 0)
+                a["stone_w"] += float(p.get("stone_weight_g", 0) or 0) * share
+                a["stone_c"] += float(p.get("stone_count", 0) or 0) * share
+                a["gross"] += g * share
+                a["items"] += it * share
+                if p["id"] not in a["packet_ids"]:
+                    a["packet_ids"].append(p["id"])
 
-    bag_ids = list(bag_metal.keys())
+    bag_ids = list(bag_acc.keys())
     bags = await db.bags.find({"id": {"$in": bag_ids}}, {"_id": 0, "id": 1, "bag_no": 1, "design_name": 1}).to_list(200)
     bag_map = {b["id"]: b for b in bags}
 
-    # Allocate finished gross, labour and items across the source bags by metal share.
     allocations = []
-    assigned_items = 0
-    for i, bid in enumerate(bag_ids):
-        share = bag_metal[bid] / total_metal
-        gross_alloc = round(gross_total * share, 4)
-        labour_alloc = round((gross_alloc / 1000.0) * rate, 2)
-        if i == len(bag_ids) - 1:
-            items_alloc = items_total - assigned_items
-        else:
-            items_alloc = int(round(items_total * share))
-            assigned_items += items_alloc
+    for bid in bag_ids:
+        a = bag_acc[bid]
+        gross_alloc = round(a["gross"], 4)
         allocations.append({
             "bag_id": bid,
             "bag_no": bag_map.get(bid, {}).get("bag_no"),
             "design_name": bag_map.get(bid, {}).get("design_name"),
-            "metal_g": bag_metal[bid],
+            "metal_g": round(a["metal"], 4),
+            "stone_weight_g": round(a["stone_w"], 4),
+            "stone_count": round(a["stone_c"], 4),
             "gross_weight_g": gross_alloc,
-            "labour_amount": labour_alloc,
-            "items_count": max(items_alloc, 0),
+            "items_count": int(round(a["items"])),
+            "labour_amount": round((gross_alloc / 1000.0) * rate, 2),
+            "packet_ids": a["packet_ids"],
         })
+
+    gross_total = round(sum(x["gross_weight_g"] for x in allocations), 4)
+    items_total = sum(x["items_count"] for x in allocations)
 
     doc = {
         "id": new_id(),
@@ -1247,12 +1357,18 @@ async def create_delivery(body: DeliveryIn, workspace: str = Query(REAL), metal:
         "bag_no": bag_map.get(bag_ids[0], {}).get("bag_no") if len(bag_ids) == 1 else "Mixed",
         "design_name": bag_map.get(bag_ids[0], {}).get("design_name") if len(bag_ids) == 1 else None,
         "is_mixed": len(bag_ids) > 1,
-        "packet_ids": body.packet_ids,
+        "packet_ids": packet_ids,
         "items_count": items_total,
         "gross_weight_g": gross_total,
         "labour_rate_per_kg": rate,
         "labour_amount": round(sum(a["labour_amount"] for a in allocations), 2),
         "allocations": allocations,
+        "needs_review": needs_review,
+        "status": "in_transit",
+        "dispatched_at": now_iso(),
+        "received_at": None,
+        "received_by": None,
+        "received_by_name": None,
         "showroom": body.showroom or "",
         "note": body.note or "",
         "created_by": user["id"],
@@ -1261,15 +1377,38 @@ async def create_delivery(body: DeliveryIn, workspace: str = Query(REAL), metal:
     }
     await db.deliveries.insert_one(dict(doc))
 
-    for pid in body.packet_ids:
+    # Packets were already atomically claimed as in_transit above — just record history.
+    for pid in packet_ids:
         await db.packets.update_one(
             {"id": pid},
-            {"$set": {"status": "delivered"}, "$push": {"history": history_entry(user, "delivered", f"Dispatched to {body.showroom or 'showroom'}")}},
+            {"$push": {"history": history_entry(user, "dispatched", f"Dispatched (in transit) to {body.showroom or 'showroom'}")}},
         )
-    # Only close bags whose goods are fully shipped; others remain open.
     for bid in bag_ids:
         await refresh_bag_status(bid, user)
     return clean(doc)
+
+
+@api.post("/deliveries/{delivery_id}/receive")
+async def receive_delivery(delivery_id: str, user: dict = Depends(get_current_user)):
+    """Acknowledge that dispatched goods have been received at the showroom."""
+    d = await db.deliveries.find_one({"id": delivery_id}, {"_id": 0})
+    if not d:
+        raise HTTPException(status_code=404, detail="Delivery not found")
+    if d.get("status") == "received":
+        return {"ok": True, "already_received": True}
+    await db.deliveries.update_one(
+        {"id": delivery_id, "status": {"$ne": "received"}},
+        {"$set": {"status": "received", "received_at": now_iso(), "received_by": user["id"], "received_by_name": user["name"]}},
+    )
+    for pid in d.get("packet_ids", []):
+        await db.packets.update_one(
+            {"id": pid, "status": "in_transit"},
+            {"$set": {"status": "delivered"}, "$push": {"history": history_entry(user, "received", "Acknowledged received at showroom")}},
+        )
+    bag_ids = [a["bag_id"] for a in d.get("allocations", [])] or ([d["bag_id"]] if d.get("bag_id") else [])
+    for bid in bag_ids:
+        await refresh_bag_status(bid, user)
+    return {"ok": True}
 
 
 # ===========================================================================

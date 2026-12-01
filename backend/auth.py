@@ -249,7 +249,7 @@ async def list_staff(user: dict = Depends(get_current_user)):
     if not roles:
         return []
     return (
-        await db.users.find({"role": {"$in": roles}}, {"_id": 0, "id": 1, "name": 1, "role": 1})
+        await db.users.find({"role": {"$in": roles}}, {"_id": 0, "id": 1, "name": 1, "role": 1, "created_at": 1})
         .sort("name", 1)
         .to_list(500)
     )

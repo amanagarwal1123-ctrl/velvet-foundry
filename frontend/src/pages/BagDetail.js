@@ -83,7 +83,8 @@ export default function BagDetail() {
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4 lg:grid-cols-6">
           <MetricTile k="issued" value={fmtG(acc.issued_metal_g)} testId="acc-issued" />
           <MetricTile labelHi="प्रोडक्शन में" labelEn="In Production" value={fmtG(acc.metal_in_production_g)} />
-          <MetricTile labelHi="डिलीवर्ड" labelEn="Delivered" value={fmtG(acc.delivered_metal_g)} tone="success" />
+          <MetricTile labelHi="रास्ते में" labelEn="In Transit" value={fmtG(acc.in_transit_metal_g)} tone="info" testId="acc-in-transit" />
+          <MetricTile labelHi="प्राप्त" labelEn="Received" value={fmtG(acc.received_metal_g)} tone="success" testId="acc-received" />
           <MetricTile labelHi="स्क्रैप" labelEn="Scrap Returned" value={fmtG(acc.scrap_returned_g)} />
           <MetricTile k="loss" labelEn="Metal Loss" value={fmtG(acc.metal_loss_g)} tone="warning" testId="acc-loss" />
           <MetricTile k="outstanding_loss" value={fmtG(acc.outstanding_loss_g)} tone="danger" testId="acc-outstanding" />
@@ -270,28 +271,32 @@ function DeliverDialog({ bag, onDone }) {
   const [open, setOpen] = useState(false);
   const [eligible, setEligible] = useState([]);
   const [selected, setSelected] = useState([]);
-  const [items, setItems] = useState('');
-  const [gross, setGross] = useState('');
+  const [lines, setLines] = useState({});
   const [showroom, setShowroom] = useState('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!open) return;
-    setSelected([]); setItems(''); setGross(''); setShowroom('');
+    setSelected([]); setLines({}); setShowroom('');
     api.get('/deliveries/eligible', { params: { workspace, metal, bag_id: bag.id } }).then((r) => setEligible(r.data || [])).catch((e) => toast.error(apiError(e)));
   }, [open, workspace, metal, bag.id]);
 
-  const toggle = (id) => setSelected((p) => p.includes(id) ? p.filter((x) => x !== id) : [...p, id]);
-  useEffect(() => {
-    const g = eligible.filter((p) => selected.includes(p.id)).reduce((s, p) => s + (p.metal_weight_g || 0) + (p.stone_weight_g || 0), 0);
-    if (selected.length) setGross(String(Math.round(g * 1000) / 1000));
-  }, [selected]); // eslint-disable-line
+  const defaultLine = (p) => ({ gross: String(Math.round(((p.metal_weight_g || 0) + (p.stone_weight_g || 0)) * 1000) / 1000), items: String(p.pieces || 0) });
+  const toggle = (p) => {
+    setSelected((prev) => {
+      if (prev.includes(p.id)) { const n = { ...lines }; delete n[p.id]; setLines(n); return prev.filter((x) => x !== p.id); }
+      setLines((l) => ({ ...l, [p.id]: defaultLine(p) }));
+      return [...prev, p.id];
+    });
+  };
+  const setLine = (id, k, v) => setLines((l) => ({ ...l, [id]: { ...l[id], [k]: v } }));
 
   const save = async () => {
     setBusy(true);
     try {
-      await api.post('/deliveries', { packet_ids: selected, items_count: Number(items || 0), gross_weight_g: Number(gross || 0), showroom }, { params: { workspace, metal } });
-      toast.success(L('डिलीवरी दर्ज हुई', 'Dispatched'));
+      const payload = { lines: selected.map((id) => ({ packet_id: id, gross_weight_g: Number(lines[id]?.gross || 0), items_count: Number(lines[id]?.items || 0) })), showroom };
+      await api.post('/deliveries', payload, { params: { workspace, metal } });
+      toast.success(L('भेजा गया (रास्ते में)', 'Dispatched (in transit)'));
       setOpen(false); onDone();
     } catch (e) { toast.error(apiError(e)); } finally { setBusy(false); }
   };
@@ -301,25 +306,32 @@ function DeliverDialog({ bag, onDone }) {
       <DialogContent>
         <DialogHeader><DialogTitle>{L('शोरूम भेजें', 'Deliver to Showroom')}</DialogTitle></DialogHeader>
         <div className="space-y-4">
-          <p className="text-xs text-muted-foreground">{L('सिर्फ़ QC पास किए सक्रिय पैकेट।', 'Only QC-passed active packets.')}</p>
+          <p className="text-xs text-muted-foreground">{L('सिर्फ़ QC पास किए सक्रिय पैकेट। हर पैकेट का असल ग्रॉस और आइटम दर्ज करें।', 'Only QC-passed active packets. Enter each packet\u2019s actual gross and item count.')}</p>
           <div>
             <p className="mb-2 text-sm font-medium">{L('पैकेट चुनें', 'Select packets')}</p>
             {eligible.length === 0 ? <p className="text-sm text-muted-foreground">{L('कोई पात्र पैकेट नहीं (पहले QC पास करें)', 'No eligible packets (pass QC first)')}</p> : (
-              <div className="space-y-2">{eligible.map((p) => (
-                <label key={p.id} className="flex items-center gap-3 rounded-lg border border-border p-2">
-                  <Checkbox checked={selected.includes(p.id)} onCheckedChange={() => toggle(p.id)} data-testid={`deliver-pkt-${p.packet_no}`} />
-                  <span className="text-sm">{p.packet_no} · {fmtG(p.metal_weight_g)}</span>
-                </label>
-              ))}</div>
+              <div className="max-h-56 space-y-2 overflow-y-auto pr-1">{eligible.map((p) => {
+                const sel = selected.includes(p.id);
+                return (
+                  <div key={p.id} className="rounded-lg border border-border p-2">
+                    <label className="flex items-center gap-3">
+                      <Checkbox checked={sel} onCheckedChange={() => toggle(p)} data-testid={`deliver-pkt-${p.packet_no}`} />
+                      <span className="text-sm">{p.packet_no} · {fmtG(p.metal_weight_g)}{p.stone_weight_g > 0 ? ` + ${L('नग', 'st')} ${fmtG(p.stone_weight_g)}` : ''}</span>
+                    </label>
+                    {sel ? (
+                      <div className="mt-2 grid grid-cols-2 gap-2 pl-7">
+                        <div className="space-y-1"><Label className="text-xs">{L('तैयार ग्रॉस (g)', 'Finished gross (g)')}</Label><Input type="number" step="any" value={lines[p.id]?.gross || ''} onChange={(e) => setLine(p.id, 'gross', e.target.value)} className="h-10" data-testid={`deliver-gross-${p.packet_no}`} /></div>
+                        <div className="space-y-1"><Label className="text-xs">{L('आइटम', 'Items')}</Label><Input type="number" step="1" value={lines[p.id]?.items || ''} onChange={(e) => setLine(p.id, 'items', e.target.value)} className="h-10" data-testid={`deliver-items-${p.packet_no}`} /></div>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}</div>
             )}
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-2"><Label><BilingualLabel k="items" /></Label><Input type="number" value={items} onChange={(e) => setItems(e.target.value)} className="h-11" data-testid="deliver-items" /></div>
-            <div className="space-y-2"><Label>{L('ग्रॉस (g)', 'Gross (g)')}</Label><Input type="number" step="any" value={gross} onChange={(e) => setGross(e.target.value)} className="h-11" data-testid="deliver-gross" /></div>
           </div>
           <div className="space-y-2"><Label><BilingualLabel k="showroom" /></Label><Input value={showroom} onChange={(e) => setShowroom(e.target.value)} className="h-11" data-testid="deliver-showroom" /></div>
         </div>
-        <DialogFooter><Button onClick={save} disabled={busy || selected.length === 0} data-testid="deliver-save">{busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}{t('confirm')}</Button></DialogFooter>
+        <DialogFooter><Button onClick={save} disabled={busy || selected.length === 0} data-testid="deliver-save">{busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}{L('भेजें', 'Dispatch')}</Button></DialogFooter>
       </DialogContent>
     </Dialog>
   );
