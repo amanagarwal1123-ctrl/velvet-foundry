@@ -1,0 +1,31 @@
+{
+  "summary": "Tested mixed-packet split origins + dispatch item validation on DEMO gold (rate 700). Backend: 76/76 checks pass via /app/tests/backend_test_iter6.py (split origins, ambiguity/over-allocation/sum-mismatch/foreign-bag 400s, child traceability, 0-item dispatch 400 with no delivery & packet stays active, child A 24g/1/16.80 stone 4g, child B 20g/1/14.00, totals 44g/30.80/2, multi-origin child + remainder, single-origin split w/o origins, direct merge->QC->dispatch regression, parallel dispatch/split idempotency, selected-bag silver recovery 0.765/0.735 with unrelated bag untouched). UI: PacketDetail split dialog shows split-source-{i} + prefilled rows only for mixed packet (none for single-origin), save works; Deliveries dialog shows defaults 24 g / 1 item for child A, 0-item edit gives server error toast and keeps dialog open, corrected dispatch posts G-0025 24 g/1 item/16.8.",
+  "backend_issues": {"critical_bugs": [], "flaky_endpoints": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"flow": "Split dialog (mixed packet)", "issue": "Source-design Select trigger is 150px wide so the selected label is truncated (e.g. 'TEST_UIA_c7fc · 2…'); minor cosmetic", "affected_selectors": ["[data-testid^='split-source-']"]},
+      {"flow": "Deliveries dialog", "issue": "After a rejected 0-item dispatch the error toast stays visible and overlaps/stacks with the following success toast (minor)", "affected_selectors": ["[data-sonner-toast]"]}
+    ]
+  },
+  "passed_tests": [
+    "Split mixed packet with origins -> child A single origin 20/2/4g/1pc, child B single origin 20/0/0/1",
+    "GET child traceability shows full 20g against correct single bag",
+    "Mixed split without origins -> 400; single-origin split without origins -> 200",
+    "Over-allocation (30g to a 20g source), origin-sum mismatch, foreign bag -> 400, parent stays active",
+    "0-item dispatch -> 400 naming packet, no delivery, packet remains active/eligible",
+    "Dispatch child A 24g/1/16.80 stone 4g persists; child B 20g/1/14.00; totals 44g/30.80/2",
+    "Multi-origin child and remainder composition correct",
+    "Direct merge->QC->dispatch regression 24/16.80 + 20/14.00",
+    "Parallel dispatch and split produce exactly one set of records",
+    "Selected-bag silver recovery regression",
+    "UI split dialog (mixed vs single), UI deliveries defaults and server error toast, UI dispatch"
+  ],
+  "test_report_links": ["/app/tests/backend_test_iter6.py"],
+  "action_item_for_main_agent": "None required. Note: TEST_-prefixed bags/packets/deliveries created in the DEMO workspace (no delete endpoints exist) remain; reset the DEMO workspace via Settings > Demo if a clean state is wanted. Optional: widen split-source select trigger.",
+  "updated_files": ["/app/tests/backend_test_iter6.py"],
+  "success_percentage": "backend: 100% (76/76), frontend: 100% of tested flows",
+  "should_call_test_agent_after_fix": "false",
+  "should_main_agent_test_itself": "true"
+}

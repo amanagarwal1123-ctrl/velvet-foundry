@@ -903,12 +903,22 @@ async def repack_packet(packet_id: str, body: RepackIn, user: dict = Depends(get
     return clean(await db.packets.find_one({"id": packet_id}))
 
 
+class SplitChildOrigin(BaseModel):
+    bag_id: str
+    design_name: Optional[str] = None
+    metal_g: float = 0
+    stone_count: float = 0
+    stone_weight_g: float = 0
+    pieces: float = 0
+
+
 class SplitChild(BaseModel):
     metal_g: float
     stone_weight_g: float = 0
     stone_count: float = 0
     pieces: float = 0
     label: str = ""
+    origins: Optional[List[SplitChildOrigin]] = None  # actual source allocation per child
 
 
 class SplitIn(BaseModel):
@@ -942,37 +952,89 @@ async def split_packet(packet_id: str, body: SplitIn, user: dict = Depends(get_c
     if rem_m < -1e-6 or rem_sw < -1e-6 or rem_sc < -1e-6 or rem_p < -1e-6:
         raise HTTPException(status_code=400, detail="Children exceed the packet's metal, stones or pieces")
 
-    parent_comp = pkt.get("composition", [])
+    # Parent per-origin availability (each source bag's actual metal / stones / pieces).
+    porigins = packet_origins(pkt)
+    parent_multi = len(porigins) > 1
+    pdesign = {o["bag_id"]: o.get("design_name") for o in porigins}
+    avail = {o["bag_id"]: {"metal": float(o["metal_g"]), "sc": float(o["stone_count"]), "sw": float(o["stone_weight_g"]), "pc": float(o["pieces"])} for o in porigins}
 
-    def child_comp(metal_g, stone_c, stone_w, pieces):
-        base = scale_composition(parent_comp, float(metal_g))
-        multi = len(base) > 1
-        total = sum(e["metal_g"] for e in base) or 1.0
-        out = []
-        for e in base:
-            share = e["metal_g"] / total
-            out.append({
-                "bag_id": e["bag_id"],
-                "design_name": e.get("design_name"),
-                "metal_g": e["metal_g"],
-                "stone_count": round(stone_c * share, 4) if multi else float(stone_c),
-                "stone_weight_g": round(stone_w * share, 4) if multi else float(stone_w),
-                "pieces": round(pieces * share) if multi else float(pieces),
-            })
-        return out
+    def resolve_child_origins(c):
+        """Return this child's composition as a list of per-source origin dicts."""
+        if c.origins:
+            origs = []
+            for o in c.origins:
+                if o.metal_g <= 0 and o.stone_count <= 0 and o.pieces <= 0:
+                    continue
+                if o.bag_id not in avail:
+                    raise HTTPException(status_code=400, detail=f"Source bag is not part of packet {pkt['packet_no']}")
+                origs.append({
+                    "bag_id": o.bag_id,
+                    "design_name": o.design_name or pdesign.get(o.bag_id),
+                    "metal_g": round(float(o.metal_g), 4),
+                    "stone_count": float(o.stone_count),
+                    "stone_weight_g": round(float(o.stone_weight_g), 4),
+                    "pieces": float(o.pieces),
+                })
+            if not origs:
+                raise HTTPException(status_code=400, detail="Each child needs at least one source origin")
+            # The origin breakdown must reconcile with the child's own totals.
+            if abs(sum(o["metal_g"] for o in origs) - float(c.metal_g)) > 1e-3 \
+               or abs(sum(o["stone_count"] for o in origs) - float(c.stone_count)) > 1e-6 \
+               or abs(sum(o["stone_weight_g"] for o in origs) - float(c.stone_weight_g)) > 1e-3 \
+               or abs(sum(o["pieces"] for o in origs) - float(c.pieces)) > 1e-6:
+                raise HTTPException(status_code=400, detail=f"Child '{c.label or ''}' source quantities must add up to its metal, stones and pieces")
+            return origs
+        # No explicit allocation: fine only when the parent is a single source.
+        if parent_multi:
+            raise HTTPException(status_code=400, detail="This is a mixed packet — identify the source bag and design for each child before splitting")
+        only = porigins[0]
+        return [{
+            "bag_id": only["bag_id"],
+            "design_name": only.get("design_name"),
+            "metal_g": round(float(c.metal_g), 4),
+            "stone_count": float(c.stone_count),
+            "stone_weight_g": round(float(c.stone_weight_g), 4),
+            "pieces": float(c.pieces),
+        }]
 
-    def make_child(label, metal_g, stone_w, stone_c, pieces, suffix):
+    child_comps = [resolve_child_origins(c) for c in children]
+
+    # Per-source usage must not exceed what the parent actually holds for that source.
+    used: dict[str, dict] = {}
+    for comp in child_comps:
+        for o in comp:
+            u = used.setdefault(o["bag_id"], {"metal": 0.0, "sc": 0.0, "sw": 0.0, "pc": 0.0})
+            u["metal"] += o["metal_g"]; u["sc"] += o["stone_count"]; u["sw"] += o["stone_weight_g"]; u["pc"] += o["pieces"]
+    for bid, u in used.items():
+        a = avail[bid]
+        if u["metal"] - a["metal"] > 1e-3 or u["sc"] - a["sc"] > 1e-6 or u["sw"] - a["sw"] > 1e-3 or u["pc"] - a["pc"] > 1e-6:
+            raise HTTPException(status_code=400, detail=f"Children exceed source bag {pdesign.get(bid) or bid}'s available metal, stones or pieces")
+
+    # Remainder (per source) retained as a live packet — never silent loss.
+    rem_comp = []
+    for bid, a in avail.items():
+        u = used.get(bid, {"metal": 0.0, "sc": 0.0, "sw": 0.0, "pc": 0.0})
+        rm = round(a["metal"] - u["metal"], 4); rsc = round(a["sc"] - u["sc"], 4)
+        rsw = round(a["sw"] - u["sw"], 4); rpc = round(a["pc"] - u["pc"])
+        if rm > 1e-6 or rsc > 1e-6 or rsw > 1e-6 or rpc > 1e-6:
+            rem_comp.append({"bag_id": bid, "design_name": pdesign.get(bid), "metal_g": rm, "stone_count": rsc, "stone_weight_g": rsw, "pieces": rpc})
+
+    def make_child(label, composition, suffix):
+        metal_g = round(sum(o["metal_g"] for o in composition), 4)
+        stone_w = round(sum(o["stone_weight_g"] for o in composition), 4)
+        stone_c = round(sum(o["stone_count"] for o in composition), 4)
+        pieces = round(sum(o["pieces"] for o in composition))
         return {
             "id": f"{packet_id}:{suffix}",  # deterministic -> idempotent retry
             "packet_no": f"{pkt['packet_no']}.{suffix}",
             "workspace": pkt["workspace"],
             "metal": pkt["metal"],
-            "bag_ids": list(pkt["bag_ids"]),
-            "composition": child_comp(float(metal_g), float(stone_c), float(stone_w), float(pieces)),
+            "bag_ids": [o["bag_id"] for o in composition],
+            "composition": composition,
             "current_step_id": pkt.get("current_step_id"),
-            "metal_weight_g": round(float(metal_g), 4),
-            "stone_weight_g": round(float(stone_w), 4),
-            "stone_count": float(stone_c),
+            "metal_weight_g": metal_g,
+            "stone_weight_g": stone_w,
+            "stone_count": stone_c,
             "pieces": float(pieces),
             "photos": [],
             "karigar_id": pkt.get("karigar_id"),
@@ -980,17 +1042,17 @@ async def split_packet(packet_id: str, body: SplitIn, user: dict = Depends(get_c
             "parent_ids": [packet_id],
             "qc_status": "none",
             "label": label,
-            "is_mixed": len(parent_comp) > 1,
+            "is_mixed": len(composition) > 1,
             "created_by": user["id"],
             "created_at": now_iso(),
             "history": [history_entry(user, "created", f"Split from {pkt['packet_no']}")],
         }
 
     # Build all child docs (plus any retained remainder) first.
-    docs = [make_child(c.label, c.metal_g, c.stone_weight_g, c.stone_count, c.pieces, chr(97 + i)) for i, c in enumerate(children)]
-    has_remainder = rem_m > 1e-6 or rem_sw > 1e-6 or rem_sc > 1e-6 or rem_p > 1e-6
+    docs = [make_child(c.label, child_comps[i], chr(97 + i)) for i, c in enumerate(children)]
+    has_remainder = bool(rem_comp)
     if has_remainder:
-        rem = make_child("Remainder / बचा", rem_m, rem_sw, rem_sc, rem_p, chr(97 + len(children)))
+        rem = make_child("Remainder / बचा", rem_comp, chr(97 + len(children)))
         rem["history"] = [history_entry(user, "created", f"Retained remainder from {pkt['packet_no']}")]
         docs.append(rem)
 
@@ -1473,6 +1535,9 @@ async def create_delivery(body: DeliveryIn, workspace: str = Query(REAL), metal:
 
     bag_acc: dict[str, dict] = {}
     needs_review = False
+    pkt_items: dict[str, int] = {}
+    pkt_known: dict[str, int] = {}
+    pkt_no: dict[str, str] = {}
 
     def acc_for(bid):
         return bag_acc.setdefault(bid, {"metal": 0.0, "stone_w": 0.0, "stone_c": 0.0, "gross": 0.0, "items": 0.0, "packet_ids": []})
@@ -1481,6 +1546,8 @@ async def create_delivery(body: DeliveryIn, workspace: str = Query(REAL), metal:
         origins = packet_origins(p)
         mixed = len(origins) > 1
         comp = p.get("composition", []) or []
+        pkt_known[p["id"]] = int(round(float(p.get("pieces", 0) or 0)))
+        pkt_no[p["id"]] = p.get("packet_no", p["id"])
         legacy_mixed = mixed and not any(("stone_weight_g" in c) or ("stone_count" in c) or ("pieces" in c) for c in comp)
         if legacy_mixed and not any((p["id"], o["bag_id"]) in explicit for o in origins):
             needs_review = True
@@ -1503,8 +1570,17 @@ async def create_delivery(body: DeliveryIn, workspace: str = Query(REAL), metal:
             a["stone_c"] += float(o["stone_count"])
             a["gross"] += g
             a["items"] += it
+            pkt_items[p["id"]] = pkt_items.get(p["id"], 0) + int(round(it))
             if p["id"] not in a["packet_ids"]:
                 a["packet_ids"].append(p["id"])
+
+    # Server-side item reconciliation: the origin item counts for a packet must add up to
+    # its known whole-piece count (a one-piece child cannot post as a zero-item shipment).
+    for pid, known in pkt_known.items():
+        if known > 0 and pkt_items.get(pid, 0) != known:
+            for d in claimed:
+                await db.packets.update_one({"id": d["id"]}, {"$set": {"status": "active"}, "$unset": {"dispatch_token": ""}})
+            raise HTTPException(status_code=400, detail=f"Packet {pkt_no.get(pid, pid)}: item counts add up to {pkt_items.get(pid, 0)} but the packet has {known} piece(s) — correct the item count before dispatch")
 
     bag_ids = list(bag_acc.keys())
     bags = await db.bags.find({"id": {"$in": bag_ids}}, {"_id": 0, "id": 1, "bag_no": 1, "design_name": 1}).to_list(200)

@@ -300,9 +300,28 @@ function RepackDialog({ pkt, onDone }) {
 function SplitDialog({ pkt, onDone }) {
   const { t, L } = useApp();
   const [open, setOpen] = useState(false);
-  const emptyRow = { metal_g: '', stone_count: '', stone_weight_g: '', pieces: '', label: '' };
+  const emptyRow = { metal_g: '', stone_count: '', stone_weight_g: '', pieces: '', label: '', source: '' };
   const [rows, setRows] = useState([{ ...emptyRow }, { ...emptyRow }]);
   const [busy, setBusy] = useState(false);
+
+  // Source origins of this packet (a merged/mixed packet knows each design's own metal + stones).
+  const origins = useMemo(() => (pkt.composition || []).map((c) => ({
+    bag_id: c.bag_id,
+    label: c.design_name || (c.bag_id || '').slice(0, 6),
+    metal: Number(c.metal_g || 0), stone_c: Number(c.stone_count || 0), stone_w: Number(c.stone_weight_g || 0), pieces: Number(c.pieces || 0),
+  })), [pkt.composition]);
+  const mixed = origins.length > 1;
+
+  // When a mixed packet is opened, pre-fill one child per source using the known
+  // composition (staff can still adjust the actual quantities going to each child).
+  useEffect(() => {
+    if (!open) return;
+    if (mixed) {
+      setRows(origins.map((o) => ({ metal_g: String(o.metal), stone_count: String(o.stone_c), stone_weight_g: String(o.stone_w), pieces: String(o.pieces), label: o.label, source: o.bag_id })));
+    } else {
+      setRows([{ ...emptyRow }, { ...emptyRow }]);
+    }
+  }, [open, mixed]); // eslint-disable-line
 
   const sum = (key) => rows.reduce((s, r) => s + Number(r[key] || 0), 0);
   const remMetal = Math.round((pkt.metal_weight_g - sum('metal_g')) * 10000) / 10000;
@@ -316,10 +335,17 @@ function SplitDialog({ pkt, onDone }) {
   const delRow = (i) => setRows((p) => p.filter((_, idx) => idx !== i));
 
   const save = async () => {
-    const children = rows
-      .filter((r) => Number(r.metal_g) > 0 || Number(r.stone_count) > 0 || Number(r.pieces) > 0)
-      .map((r) => ({ metal_g: Number(r.metal_g || 0), stone_count: Number(r.stone_count || 0), stone_weight_g: Number(r.stone_weight_g || 0), pieces: Number(r.pieces || 0), label: r.label }));
-    if (children.length < 1) { toast.error(L('कम से कम एक पैकेट', 'At least one child packet')); return; }
+    const live = rows.filter((r) => Number(r.metal_g) > 0 || Number(r.stone_count) > 0 || Number(r.pieces) > 0);
+    if (live.length < 1) { toast.error(L('कम से कम एक पैकेट', 'At least one child packet')); return; }
+    if (mixed && live.some((r) => !r.source)) { toast.error(L('हर पैकेट का स्रोत डिज़ाइन चुनें', 'Choose the source design for each child')); return; }
+    const children = live.map((r) => {
+      const base = { metal_g: Number(r.metal_g || 0), stone_count: Number(r.stone_count || 0), stone_weight_g: Number(r.stone_weight_g || 0), pieces: Number(r.pieces || 0), label: r.label };
+      if (mixed) {
+        const o = origins.find((x) => x.bag_id === r.source);
+        base.origins = [{ bag_id: r.source, design_name: o?.label, metal_g: base.metal_g, stone_count: base.stone_count, stone_weight_g: base.stone_weight_g, pieces: base.pieces }];
+      }
+      return base;
+    });
     setBusy(true);
     try {
       const { data } = await api.post(`/packets/${pkt.id}/split`, { children });
@@ -333,11 +359,20 @@ function SplitDialog({ pkt, onDone }) {
       <DialogTrigger asChild><Button variant="outline" className="h-11" data-testid="split-btn"><SplitIcon className="mr-2 h-4 w-4" />{t('split')}</Button></DialogTrigger>
       <DialogContent className="max-w-2xl">
         <DialogHeader><DialogTitle>{t('split')} · {fmtG(pkt.metal_weight_g)} · {pkt.stone_count || 0} {L('नग', 'stones')} · {pkt.pieces || 0} {L('पीस', 'pcs')}</DialogTitle></DialogHeader>
+        {mixed ? <p className="text-xs text-muted-foreground" data-testid="split-mixed-note">{L('यह मिश्रित पैकेट है — हर पैकेट का असल स्रोत डिज़ाइन और मात्रा पहचानें।', 'This is a mixed packet — identify each child\u2019s actual source design and quantities.')}</p> : null}
         <div className="space-y-3 max-h-[55vh] overflow-y-auto pr-1">
           {rows.map((r, i) => (
             <div key={i} className="rounded-lg border border-border p-3">
-              <div className="mb-2 flex items-center justify-between">
-                <Input placeholder={L('लेबल', 'Label')} value={r.label} onChange={(e) => setRow(i, 'label', e.target.value)} className="h-9 max-w-[160px]" />
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Input placeholder={L('लेबल', 'Label')} value={r.label} onChange={(e) => setRow(i, 'label', e.target.value)} className="h-9 max-w-[150px]" />
+                  {mixed ? (
+                    <Select value={r.source} onValueChange={(v) => setRow(i, 'source', v)}>
+                      <SelectTrigger className="h-9 w-[200px]" data-testid={`split-source-${i}`}><SelectValue placeholder={L('स्रोत डिज़ाइन', 'Source design')} /></SelectTrigger>
+                      <SelectContent>{origins.map((o) => <SelectItem key={o.bag_id} value={o.bag_id} data-testid={`split-source-${i}-${o.label}`}>{o.label} · {fmtG(o.metal)}</SelectItem>)}</SelectContent>
+                    </Select>
+                  ) : null}
+                </div>
                 {rows.length > 1 ? <Button type="button" variant="ghost" size="icon" className="h-9 w-9 text-destructive" onClick={() => delRow(i)}><Trash2 className="h-4 w-4" /></Button> : null}
               </div>
               <div className="grid grid-cols-4 gap-2">
